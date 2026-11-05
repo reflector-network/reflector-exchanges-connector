@@ -26,7 +26,23 @@ function candle(ts, completed) {
     return new TradeData({ts, volume: '100', quoteVolume: '200', inversed: false, source: 'test', completed})
 }
 
-const {fetchPairTradesData, ensureMarketLoaded} = ExchangesPriceProvider
+const {fetchMarketTradesData, mergeMarketsTradesData, ensureMarketLoaded} = ExchangesPriceProvider
+
+/**
+ * One pair read through one market, the way `first` mode reads it.
+ * @param {object} provider - provider or stub
+ * @param {Pair} pair - pair to fetch
+ * @param {number} timestamp - first candle timestamp
+ * @param {number} timeframe - timeframe in minutes
+ * @param {number} count - number of candles
+ * @param {number} timeout - request timeout
+ * @param {number} [deadlineAt] - epoch milliseconds after which no retry starts
+ * @returns {Promise<TradeData[]>}
+ */
+async function fetchPairTradesData(provider, pair, timestamp, timeframe, count, timeout, deadlineAt) {
+    const tradesData = await fetchMarketTradesData(provider, pair, {symbol: 'BTCUSDT', inversed: true}, timestamp, timeframe, count, timeout, deadlineAt)
+    return mergeMarketsTradesData(provider, [tradesData], timestamp, timeframe, count)
+}
 
 beforeAll(() => {
     jest.spyOn(console, 'debug').mockImplementation(() => {})
@@ -37,7 +53,7 @@ afterAll(() => {
     jest.restoreAllMocks()
 })
 
-describe('fetchPairTradesData', () => {
+describe('fetching one market', () => {
     test('returns confirmed data on the first attempt', async () => {
         const provider = stubProvider('test', () => [candle(start, true), candle(start + 60, true)])
         const result = await fetchPairTradesData(provider, pair, start, 1, 2, 100)
@@ -134,22 +150,21 @@ describe('getPriceData deadline', () => {
     }
 
     /**
-     * Replaces a real provider's network calls
+     * Replaces a real provider's network calls and gives it a market list, so every pair of the test costs a request
      * @param {string} name - provider name
      * @param {Function} getTradesData - stubbed getTradesData
+     * @param {string[]} [markets] - the exchange's market list
      * @returns {{getTradesData: jest.SpyInstance, restore: Function}}
      */
-    function mockProvider(name, getTradesData) {
+    function mockProvider(name, getTradesData, markets = ['BTCUSDT', 'ETHUSDT']) {
         const [provider] = ExchangesPriceProvider.providers.filter(p => p.name === name)
-        const loadMarkets = jest.spyOn(provider, 'loadMarkets').mockImplementation(() => {
-            provider.markets = ['BTCUSDT']
-            provider.marketsLoadedAt = Date.now()
-        })
+        const {markets: previousMarkets, marketsLoadedAt, cachedMarkets} = provider
+        Object.assign(provider, {markets, marketsLoadedAt: Date.now(), cachedMarkets: {}})
         const trades = jest.spyOn(provider, 'getTradesData').mockImplementation(getTradesData)
         return {
             getTradesData: trades,
             restore: () => {
-                loadMarkets.mockRestore()
+                Object.assign(provider, {markets: previousMarkets, marketsLoadedAt, cachedMarkets})
                 trades.mockRestore()
             }
         }
@@ -178,33 +193,53 @@ describe('getPriceData deadline', () => {
     })
 
     test('an exchange that hangs does not hold back the others', async () => {
-        mocks = [mockProvider('binance', () => answer('binance')), mockProvider('kraken', hang)]
+        mocks = [mockProvider('binance', () => answer('binance')), mockProvider('bybit', hang)]
         const started = Date.now()
-        const matrix = await fetch(['BTC'], ['binance', 'kraken'])
+        const matrix = await fetch(['BTC'], ['binance', 'bybit'])
         const elapsed = Date.now() - started
         expect(elapsed).toBeGreaterThanOrEqual(290)
         expect(elapsed).toBeLessThan(2000)
         for (const slot of [matrix[0][0], matrix[1][0]]) {
             expect(bySource(slot, 'binance').volume).toBe(1000000000n)
-            expect(bySource(slot, 'kraken').volume).toBe(0n) //same placeholder as a failed request
+            expect(bySource(slot, 'bybit').volume).toBe(0n) //same placeholder as a failed request
         }
-        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 1 pairs from kraken'))
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 1 pairs from bybit'))
     })
 
     test('pairs that answered before the deadline are kept', async () => {
-        mocks = [mockProvider('kraken', p => (p.quote.name === 'ETH' ? hang() : answer('kraken')))]
-        const matrix = await fetch(['BTC', 'ETH'], ['kraken'])
-        expect(bySource(matrix[0][0], 'kraken').volume).toBe(1000000000n)
-        expect(bySource(matrix[0][1], 'kraken').volume).toBe(0n)
-        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from kraken'))
+        mocks = [mockProvider('bybit', p => (p.quote.name === 'ETH' ? hang() : answer('bybit')))]
+        const matrix = await fetch(['BTC', 'ETH'], ['bybit'])
+        expect(bySource(matrix[0][0], 'bybit').volume).toBe(1000000000n)
+        expect(bySource(matrix[0][1], 'bybit').volume).toBe(0n)
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from bybit'))
+    })
+
+    test('in combine mode a pair is left out until all of its markets have answered', async () => {
+        const markets = ['BTCUSDT', 'BTCUSDC', 'ETHUSDT', 'ETHUSDC']
+        mocks = [mockProvider('binance', (p, ts, timeframe, count, timeout, market) => (market.symbol === 'ETHUSDC' ? hang() : answer('binance')), markets)]
+        const matrix = await fetch(['BTC', 'ETH'], ['binance'], {marketMode: 'combine'})
+        expect(bySource(matrix[0][0], 'binance').volume).toBe(2000000000n) //both markets of BTC answered
+        expect(bySource(matrix[0][1], 'binance').volume).toBe(0n) //one market of ETH did not
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
     })
 
     test('no batch starts after the deadline', async () => {
-        const kraken = mockProvider('kraken', () => later(400, answer('kraken')))
-        mocks = [kraken]
-        await fetch(['BTC', 'ETH'], ['kraken'], {batchSize: 1})
+        const bybit = mockProvider('bybit', () => later(400, answer('bybit')))
+        mocks = [bybit]
+        await fetch(['BTC', 'ETH'], ['bybit'], {batchSize: 1})
         await later(300)
-        expect(kraken.getTradesData).toHaveBeenCalledTimes(1)
+        expect(bybit.getTradesData).toHaveBeenCalledTimes(1)
+    })
+
+    test('a batch whose turn comes after the deadline does not start', async () => {
+        //okx sends no other batch in this file, so its first batch starts at once and its second is due 400 ms later
+        const okx = mockProvider('okx', () => answer('okx'), ['BTC-USDT', 'ETH-USDT'])
+        mocks = [okx]
+        const matrix = await fetch(['BTC', 'ETH'], ['okx'], {batchSize: 1, batchDelay: 400})
+        expect(bySource(matrix[0][0], 'okx').volume).toBe(1000000000n)
+        expect(bySource(matrix[0][1], 'okx').volume).toBe(0n)
+        await later(300)
+        expect(okx.getTradesData).toHaveBeenCalledTimes(1)
     })
 
     test('no retry starts after the deadline', async () => {
@@ -218,12 +253,12 @@ describe('getPriceData deadline', () => {
     })
 
     test('a healthy fetch returns as soon as every exchange answers', async () => {
-        mocks = [mockProvider('binance', () => later(20, answer('binance'))), mockProvider('kraken', () => answer('kraken'))]
+        mocks = [mockProvider('binance', () => later(20, answer('binance'))), mockProvider('bybit', () => answer('bybit'))]
         const started = Date.now()
-        const matrix = await fetch(['BTC'], ['binance', 'kraken'], {deadline: 10000})
+        const matrix = await fetch(['BTC'], ['binance', 'bybit'], {deadline: 10000})
         expect(Date.now() - started).toBeLessThan(1000)
         expect(bySource(matrix[0][0], 'binance').volume).toBe(1000000000n)
-        expect(bySource(matrix[0][0], 'kraken').volume).toBe(1000000000n)
+        expect(bySource(matrix[0][0], 'bybit').volume).toBe(1000000000n)
     })
 
     test('a missing or invalid deadline falls back to the default instead of ending the fetch at once', async () => {

@@ -15,6 +15,7 @@ const RequestError = require('./providers/request-error')
  * @typedef {import('./models/asset')} Asset
  * @typedef {import('./models/trade-data')} TradeData
  * @typedef {import('./providers/price-provider-base')} PriceProviderBase
+ * @typedef {import('./providers/price-provider-base').Market} Market
  */
 
 /**
@@ -39,13 +40,17 @@ const RequestError = require('./providers/request-error')
  * @property {string[]} [sources] - list of sources to fetch data from
  * @property {number} [timeout] - request timeout
  * @property {number} [deadline] - time limit for the whole fetch, in milliseconds; requests still running then are ignored
+ * @property {('first'|'combine')} [marketMode] - read only the first market a source has for a pair (default), or sum
+ * the volumes of all its markets for the pair, one per quote currency
  */
 
 //one exchange that hangs must not hold back the others: after the deadline the fetch returns what has answered, and every
 //pair still running counts as a failed request. 45 s keeps the fetch well inside the node's 90 s budget
 const fetchDeadline = 45000
 
-const defaultFetchOptions = {batchSize: 10, batchDelay: 2000, sources: ['binance', 'bybit', 'coinbase', 'kraken', 'okx'], deadline: fetchDeadline} //ignore gate for now
+const defaultFetchOptions = {batchSize: 10, batchDelay: 2000, sources: ['binance', 'bybit', 'coinbase', 'kraken', 'okx'], deadline: fetchDeadline, marketMode: 'first'} //ignore gate for now
+
+const marketModes = ['first', 'combine']
 
 /**
  * @typedef {Object} PriceData
@@ -77,19 +82,50 @@ function getPairs(assets, baseAsset) {
 }
 
 /**
- * Splits pairs into batches
- * @param {Pair[]} pairs - list of pairs
+ * Splits requests into batches
+ * @template T
+ * @param {T[]} items - list of requests
  * @param {number} batchSize - batch size
- * @returns {Array<Pair[]>} list of pairs batches
+ * @returns {Array<T[]>} list of batches
  */
-function getPairsBatches(pairs, batchSize) {
+function getBatches(items, batchSize) {
+    if (items.length === 0)
+        return []
     if (batchSize <= 0)
-        return [pairs]
-    const pairsBatches = []
-    for (let i = 0; i < pairs.length; i += batchSize) {
-        pairsBatches.push(pairs.slice(i, i + batchSize))
+        return [items]
+    const batches = []
+    for (let i = 0; i < items.length; i += batchSize) {
+        batches.push(items.slice(i, i + batchSize))
     }
-    return pairsBatches
+    return batches
+}
+
+/**
+ * @typedef {Object} MarketRequest
+ * @property {number} pairIndex - index of the pair in the requested list
+ * @property {Pair} pair - pair the market belongs to
+ * @property {Market|null} market - market to read; null when the source has none for the pair, which costs no request
+ */
+
+/**
+ * One request per pair in `first` mode, one per market in `combine` mode. A pair without a market gets one entry with a
+ * null market, which is answered without a request.
+ * @param {PriceProviderBase} provider - provider with loaded markets
+ * @param {Pair[]} pairs - pairs to fetch
+ * @param {string} marketMode - first or combine
+ * @returns {MarketRequest[]}
+ */
+function getMarketRequests(provider, pairs, marketMode) {
+    const requests = []
+    pairs.forEach((pair, pairIndex) => {
+        const markets = provider.getMarkets(pair)
+        const selected = marketMode === 'combine' ? markets : markets.slice(0, 1)
+        if (selected.length === 0)
+            requests.push({pairIndex, pair, market: null})
+        for (const market of selected)
+            requests.push({pairIndex, pair, market})
+    })
+    return requests
 }
 
 /**
@@ -104,6 +140,9 @@ function getSupportedProviders(sources) {
 const maxAttempts = 3
 const retryDelay = 200
 const marketsWindow = 6 * 60 * 60 * 1000
+
+//start of each provider's latest batch, reserved in advance, so batches stay apart across calls too
+const batchStarts = new Map()
 
 /**
  * @param {number} ms - delay in milliseconds
@@ -151,34 +190,36 @@ function emptyCandles(provider, timestamp, timeframe, count) {
 }
 
 /**
- * Fetches one pair from one provider. Always resolves to `count` candles: retries only retryable transport failures and
- * unconfirmed candles (with a linear back-off); after the last attempt unconfirmed candles are blanked, failures yield
- * placeholders, so the aggregated matrix stays dense. No retry starts after the deadline.
+ * Fetches one market of a pair from one provider. Retries only retryable transport failures and unconfirmed candles
+ * (with a linear back-off). No retry starts after the deadline.
  * @param {PriceProviderBase} provider - provider to query
  * @param {Pair} pair - pair to fetch
+ * @param {Market|null} [market] - market to read; see `getTradesData`
  * @param {number} timestamp - first candle timestamp in seconds
  * @param {number} timeframe - timeframe in minutes
  * @param {number} count - number of candles
  * @param {number} timeout - request timeout in milliseconds
  * @param {number} [deadlineAt] - epoch milliseconds after which no retry starts
- * @returns {Promise<TradeData[]>}
+ * @returns {Promise<TradeData[]|null>} `count` candles, those still unconfirmed after the last attempt left unconfirmed;
+ * null when no attempt returned data
  */
-async function fetchPairTradesData(provider, pair, timestamp, timeframe, count, timeout, deadlineAt = Infinity) {
+async function fetchMarketTradesData(provider, pair, market, timestamp, timeframe, count, timeout, deadlineAt = Infinity) {
+    const label = market ? `${pair.name} (${market.symbol})` : pair.name
     const errors = []
     let lastTradesData = null
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         if (attempt > 1 && Date.now() >= deadlineAt)
             break
         try {
-            const tradesData = await provider.getTradesData(pair, timestamp, timeframe, count, timeout)
+            const tradesData = await provider.getTradesData(pair, timestamp, timeframe, count, timeout, market)
             if (!tradesData) {
-                console.debug(`No data for ${pair.name} from ${provider.name}`)
+                console.debug(`No data for ${label} from ${provider.name}`)
                 return emptyCandles(provider, timestamp, timeframe, count)
             }
             if (tradesData.every(trade => trade.completed))
                 return tradesData
             lastTradesData = tradesData
-            console.debug(`Incomplete data for ${pair.name} from ${provider.name}. ${attempt < maxAttempts ? 'Retrying...' : 'Keeping the confirmed candles.'}`)
+            console.debug(`Incomplete data for ${label} from ${provider.name}. ${attempt < maxAttempts ? 'Retrying...' : 'Keeping the confirmed candles.'}`)
         } catch (error) {
             errors.push(error.message)
             if (!(error instanceof RequestError) || !error.retryable)
@@ -188,10 +229,61 @@ async function fetchPairTradesData(provider, pair, timestamp, timeframe, count, 
             await sleep(retryDelay * attempt)
     }
     if (errors.length > 0)
-        console.warn(`Failed to get data for ${pair.name} from ${provider.name}: ${errors.join(', ')}`)
-    if (lastTradesData)
-        return lastTradesData.map(trade => trade.completed ? trade : emptyCandle(provider, trade.ts))
-    return emptyCandles(provider, timestamp, timeframe, count)
+        console.warn(`Failed to get data for ${label} from ${provider.name}: ${errors.join(', ')}`)
+    return lastTradesData
+}
+
+/**
+ * Turns the candles of a pair's markets into the provider's `count` candles for the pair, so the aggregated matrix
+ * stays dense. Each minute is the exact sum of the confirmed candles of the markets that returned data: a market that
+ * failed, or a candle still unconfirmed, is left out, and a minute with nothing left is blank. A node that missed a
+ * market reports a smaller sum that the other nodes do not confirm, just as they would not confirm a blank one; when
+ * every node missed the same market, their smaller sums agree and the source still counts.
+ * @param {PriceProviderBase} provider - source of the candles
+ * @param {Array<TradeData[]|null>} marketsTradesData - candles of each market, as `fetchMarketTradesData` returns them
+ * @param {number} timestamp - first candle timestamp in seconds
+ * @param {number} timeframe - timeframe in minutes
+ * @param {number} count - number of candles
+ * @returns {TradeData[]}
+ */
+function mergeMarketsTradesData(provider, marketsTradesData, timestamp, timeframe, count) {
+    const fetched = marketsTradesData.filter(tradesData => tradesData)
+    if (fetched.length === 0)
+        return emptyCandles(provider, timestamp, timeframe, count)
+    if (fetched.length === 1)
+        return fetched[0].map(trade => trade.completed ? trade : emptyCandle(provider, trade.ts))
+    return Array.from({length: count}, (_, i) => {
+        const ts = timestamp + i * timeframe * 60
+        const trades = fetched
+            .map(tradesData => tradesData[i])
+            .filter(trade => trade && trade.completed && trade.ts === ts)
+        if (trades.length === 0)
+            return emptyCandle(provider, ts)
+        let volume = 0n
+        let quoteVolume = 0n
+        for (const trade of trades) {
+            volume += trade.volume
+            quoteVolume += trade.quoteVolume
+        }
+        return new TradeData({ts, volume, quoteVolume, inversed: false, source: provider.name, completed: true})
+    })
+}
+
+/**
+ * Waits for the provider's next batch slot. Batches of one provider start at least `batchDelay` apart whichever call
+ * they belong to, so a call that follows another one right away, or runs next to it, does not double the request rate.
+ * The slot is reserved before the wait, so concurrent calls take turns. Nothing waits after a call's last batch.
+ * @param {PriceProviderBase} provider - provider about to send a batch
+ * @param {number} batchDelay - minimum milliseconds between the starts of two batches
+ * @returns {Promise<void>}
+ */
+async function waitForBatchSlot(provider, batchDelay) {
+    const now = Date.now()
+    const previous = batchStarts.get(provider)
+    const slot = previous === undefined || !(batchDelay > 0) ? now : Math.max(now, previous + batchDelay)
+    batchStarts.set(provider, slot)
+    if (slot > now)
+        await sleep(slot - now)
 }
 
 /**
@@ -226,40 +318,46 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
 
 /**
  * Fills `slots` (one per pair, in pair order) as each pair settles, so a caller that stops waiting at the deadline keeps
- * every pair that has answered. No batch starts after the deadline.
+ * every pair that has answered. A pair settles when the last of its markets does. No batch starts after the deadline.
  * @param {PriceProviderBase} provider - provider to fetch from
- * @param {Array<Pair[]>} pairsBatches - pairs split into batches
+ * @param {Pair[]} pairs - pairs to fetch
  * @param {number} timestamp - first candle timestamp in seconds
  * @param {number} timeframe - timeframe in minutes
  * @param {number} count - number of candles
- * @param {number} batchDelay - delay between batches in milliseconds
- * @param {number} timeout - request timeout in milliseconds
+ * @param {{batchSize: number, batchDelay: number, timeout: number, marketMode: string}} options - batch size in
+ * requests, minimum milliseconds between batch starts, request timeout in milliseconds, market mode
  * @param {Array<TradeData[]>} slots - receives the trades data of each pair
  * @param {number} deadlineAt - epoch milliseconds after which no new work starts
  * @returns {Promise<boolean>} false if the provider failed as a whole
  */
-async function getProviderTradesData(provider, pairsBatches, timestamp, timeframe, count, batchDelay, timeout, slots, deadlineAt) {
+async function getProviderTradesData(provider, pairs, timestamp, timeframe, count, options, slots, deadlineAt) {
+    const {batchSize, batchDelay, timeout, marketMode} = options
     //defence in depth: every callee swallows its own failures today, so this cannot fire unless a future provider throws synchronously
     try {
         await ensureMarketLoaded(provider, timeout, deadlineAt)
-        let offset = 0
-        for (const pairsBatch of pairsBatches) {
-            if (Date.now() >= deadlineAt)
+        const requests = getMarketRequests(provider, pairs, marketMode)
+        const results = new Array(requests.length)
+        const pairRequests = pairs.map(() => [])
+        requests.forEach(({pairIndex}, index) => pairRequests[pairIndex].push(index))
+        const unsettled = pairRequests.map(pairIndexes => pairIndexes.length)
+        const fetchRequest = async index => {
+            const {pairIndex, pair, market} = requests[index]
+            results[index] = await fetchMarketTradesData(provider, pair, market, timestamp, timeframe, count, timeout, deadlineAt)
+            unsettled[pairIndex]--
+            if (unsettled[pairIndex] > 0)
+                return
+            //the last market of the pair has settled
+            const pairResults = pairRequests[pairIndex].map(i => results[i])
+            slots[pairIndex] = mergeMarketsTradesData(provider, pairResults, timestamp, timeframe, count)
+        }
+        const indexes = requests.map((_, index) => index)
+        //a pair without a market is answered without a request (zero or identity candles), so it takes no batch slot
+        await Promise.all(indexes.filter(index => !requests[index].market).map(fetchRequest))
+        for (const batch of getBatches(indexes.filter(index => requests[index].market), batchSize)) {
+            await waitForBatchSlot(provider, batchDelay)
+            if (Date.now() >= deadlineAt) //checked after the wait for the slot, which can itself run past the deadline
                 break
-            const batchStart = Date.now()
-            const batchOffset = offset
-            await Promise.all(pairsBatch.map((pair, i) =>
-                fetchPairTradesData(provider, pair, timestamp, timeframe, count, timeout, deadlineAt)
-                    .then(tradesData => {
-                        slots[batchOffset + i] = tradesData
-                    })))
-            offset += pairsBatch.length
-            if (batchDelay > 0) { //delay between batches
-                const elapsed = Date.now() - batchStart
-                if (elapsed < batchDelay) {
-                    await new Promise(resolve => setTimeout(resolve, batchDelay - elapsed))
-                }
-            }
+            await Promise.all(batch.map(fetchRequest))
         }
     } catch (error) {
         console.error(`Error fetching data from ${provider.name}: ${error.message}`)
@@ -286,15 +384,18 @@ class ExchangesPriceProvider {
             throw new Error('Timeframe should be less than or equal to 60 minutes')
         }
 
-        const {batchSize, sources, batchDelay, timeout, deadline} = {...defaultFetchOptions, ...options}
+        const settings = {...defaultFetchOptions, ...options}
+        const {batchSize, sources, batchDelay, timeout, deadline, marketMode = defaultFetchOptions.marketMode} = settings
+        if (!marketModes.includes(marketMode))
+            throw new Error(`Unknown market mode: ${marketMode}`)
         const fetchTime = deadline > 0 ? deadline : fetchDeadline //a missing or invalid value must not end the fetch at once
         const deadlineAt = Date.now() + fetchTime
 
-        const pairsBatches = getPairsBatches(pairs, batchSize)
+        const fetchOptions = {batchSize, batchDelay, timeout, marketMode}
         const providersData = getSupportedProviders(sources).map(provider => {
             const providerData = {provider, slots: new Array(pairs.length), failed: false}
             const {slots} = providerData
-            providerData.done = getProviderTradesData(provider, pairsBatches, from, period, count, batchDelay, timeout, slots, deadlineAt)
+            providerData.done = getProviderTradesData(provider, pairs, from, period, count, fetchOptions, slots, deadlineAt)
                 .then(ok => {
                     providerData.failed = !ok
                 })
@@ -338,7 +439,8 @@ class ExchangesPriceProvider {
 }
 
 //exposed for tests
-ExchangesPriceProvider.fetchPairTradesData = fetchPairTradesData
+ExchangesPriceProvider.fetchMarketTradesData = fetchMarketTradesData
+ExchangesPriceProvider.mergeMarketsTradesData = mergeMarketsTradesData
 ExchangesPriceProvider.ensureMarketLoaded = ensureMarketLoaded
 ExchangesPriceProvider.providers = supportedProviders
 
