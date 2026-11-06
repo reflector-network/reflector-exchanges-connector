@@ -5,6 +5,8 @@ const OkxPriceProvider = require('./providers/okx-price-provider')
 const KrakenPriceProvider = require('./providers/kraken-price-provider')
 const CoinbasePriceProvider = require('./providers/coinbase-price-provider')
 const GatePriceProvider = require('./providers/gate-price-provider')
+const BitstampPriceProvider = require('./providers/bitstamp-price-provider')
+const CryptoComPriceProvider = require('./providers/cryptocom-price-provider')
 const Pair = require('./models/pair')
 const TradeData = require('./models/trade-data')
 const {getAsset} = require('./assets-cache')
@@ -48,7 +50,13 @@ const RequestError = require('./providers/request-error')
 //pair still running counts as a failed request. 45 s keeps the fetch well inside the node's 90 s budget
 const fetchDeadline = 45000
 
-const defaultFetchOptions = {batchSize: 10, batchDelay: 2000, sources: ['binance', 'bybit', 'coinbase', 'kraken', 'okx'], deadline: fetchDeadline, marketMode: 'first'} //ignore gate for now
+const defaultFetchOptions = {
+    batchSize: 10,
+    batchDelay: 2000,
+    sources: ['binance', 'bybit', 'coinbase', 'kraken', 'okx', 'bitstamp', 'cryptocom'], //ignore gate for now
+    deadline: fetchDeadline,
+    marketMode: 'first'
+}
 
 const marketModes = ['first', 'combine']
 
@@ -64,7 +72,9 @@ const supportedProviders = [
     new OkxPriceProvider(),
     new KrakenPriceProvider(),
     new GatePriceProvider(),
-    new CoinbasePriceProvider()
+    new CoinbasePriceProvider(),
+    new BitstampPriceProvider(),
+    new CryptoComPriceProvider()
 ]
 
 /**
