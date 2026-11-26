@@ -13,6 +13,9 @@ class CryptoComPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USD', 'USDT', 'USDC']
 
+    //see "Assets a provider does not price" in the README
+    skip = ['USDT', 'EURC']
+
     /**
      * Crypto.com answers {code, result: {data: [...]}}; any code other than 0 is a failure.
      * @param {any} data - response payload

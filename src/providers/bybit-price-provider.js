@@ -13,6 +13,9 @@ class BybitPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
+    //see "Assets a provider does not price" in the README
+    skip = ['USDT']
+
     /**
      * @param {any} data - response payload; retCode 0 is success
      * @returns {any[]} result.list

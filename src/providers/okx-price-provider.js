@@ -13,6 +13,9 @@ class OkxPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
+    //see "Assets a provider does not price" in the README
+    skip = ['USDT', 'EURC']
+
     /**
      * @param {any} data - response payload; code '0' is success
      * @returns {any[]} data list

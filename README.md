@@ -58,6 +58,21 @@ Any other value throws. Every node must use the same mode, since it changes the 
 
 `combine` mode, with up to three markets per pair, takes up to three times as many batches as `first` mode. `reflector-node` estimates its fetch timeout from the number of pairs, so turning `combine` on there also needs that estimate to count markets.
 
+## Assets a provider does not price
+
+A provider's `skip` list names the assets it gives no dollar price for although the exchange lists a market: the market is too quiet to count as a source. A skipped asset keeps its slot with zero-volume candles and costs no request. The provider's other assets are read as usual, and so are the skipped asset's markets against anything but `USD`.
+
+| Provider | Does not price |
+| --- | --- |
+| Bitget | USDT, USDC |
+| Bitstamp | USDC, EURC |
+| Bybit | USDT |
+| Crypto.com | USDT, EURC |
+| OKX | USDT, EURC |
+| WhiteBIT | USDT, USDC |
+
+An asset goes on a provider's list when the median five-minute dollar volume of its market there is under 1,000 over 48 hours. `node tools/measure-markets.js [hours] [assets]` (48 and `USDT,USDC,EURC` by default) measures that with the providers' own code and the lists ignored. For each market it prints the share of five-minute windows with trades, the total, the 10th-percentile and median window volume, the largest gap from the busiest market of the same asset, and whether the result agrees with the list. It calls the exchanges directly and only reports: a list changes by an edit. Every node must run the same lists, since a skipped asset changes the candles a node reports.
+
 ## Tests
 
 - `npm test`: offline (local HTTP server and stubbed requests).
