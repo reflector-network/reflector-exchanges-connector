@@ -11,7 +11,7 @@ class KucoinPriceProvider extends PriceProviderBase {
 
     name = 'kucoin'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * KuCoin answers {code, data}; any code other than '200000' is a failure, sent with {code, msg}.

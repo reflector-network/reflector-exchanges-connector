@@ -11,7 +11,7 @@ class CoinbasePriceProvider extends PriceProviderBase {
 
     name = 'coinbase'
 
-    quoteOrder = ['USD', 'USDT', 'USDC']
+    quoteCurrencies = ['USD', 'USDT', 'USDC']
 
     /**
      * Coinbase answers errors with an object {message} where a list is expected.

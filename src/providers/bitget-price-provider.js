@@ -11,7 +11,7 @@ class BitgetPriceProvider extends PriceProviderBase {
 
     name = 'bitget'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * Bitget answers {code, msg, data}; any code other than '00000' is a failure.

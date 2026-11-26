@@ -11,7 +11,7 @@ class CryptoComPriceProvider extends PriceProviderBase {
 
     name = 'cryptocom'
 
-    quoteOrder = ['USD', 'USDT', 'USDC']
+    quoteCurrencies = ['USD', 'USDT', 'USDC']
 
     /**
      * Crypto.com answers {code, result: {data: [...]}}; any code other than 0 is a failure.

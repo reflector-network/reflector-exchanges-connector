@@ -11,7 +11,7 @@ class OkxPriceProvider extends PriceProviderBase {
 
     name = 'okx'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * @param {any} data - response payload; code '0' is success

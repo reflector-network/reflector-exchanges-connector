@@ -11,7 +11,7 @@ class BitstampPriceProvider extends PriceProviderBase {
 
     name = 'bitstamp'
 
-    quoteOrder = ['USD', 'USDT', 'USDC']
+    quoteCurrencies = ['USD', 'USDT', 'USDC']
 
     /**
      * Bitstamp answers errors with an object {code, errors: [{message}]}.

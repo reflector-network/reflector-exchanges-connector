@@ -1,6 +1,6 @@
 /*eslint-disable no-undef */
 const Pair = require('../src/models/pair')
-const {getAsset} = require('../src/assets-cache')
+const Asset = require('../src/models/asset')
 
 /**
  * @typedef {import('../src/providers/price-provider-base')} PriceProviderBase
@@ -70,13 +70,13 @@ const assets = [
 ]
 
 const pairs = {
-    normalPair: new Pair(getAsset('USD'), getAsset('BTC')),
-    invertedPair: new Pair(getAsset('BTC'), getAsset('USD')),
+    normalPair: new Pair(new Asset('USD'), new Asset('BTC')),
+    invertedPair: new Pair(new Asset('BTC'), new Asset('USD')),
     invalidPair: new Pair(
-        getAsset('UASC'),
-        getAsset('SOME')
+        new Asset('UASC'),
+        new Asset('SOME')
     ),
-    selfPair: new Pair(getAsset('BTC'), getAsset('BTC'))
+    selfPair: new Pair(new Asset('BTC'), new Asset('BTC'))
 }
 
 module.exports = {getPriceTest, loadMarkets, getTimestamp, pairs, assets}

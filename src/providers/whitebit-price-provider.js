@@ -21,7 +21,7 @@ class WhitebitPriceProvider extends PriceProviderBase {
 
     name = 'whitebit'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * WhiteBIT answers errors with {success: false, message}.

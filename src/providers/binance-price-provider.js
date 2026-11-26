@@ -11,7 +11,7 @@ class BinancePriceProvider extends PriceProviderBase {
 
     name = 'binance'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * Binance answers errors with HTTP 200 and an object {code, msg} where a list is expected.

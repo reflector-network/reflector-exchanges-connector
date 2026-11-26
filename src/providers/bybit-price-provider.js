@@ -11,7 +11,7 @@ class BybitPriceProvider extends PriceProviderBase {
 
     name = 'bybit'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * @param {any} data - response payload; retCode 0 is success

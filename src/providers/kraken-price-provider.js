@@ -11,7 +11,9 @@ class KrakenPriceProvider extends PriceProviderBase {
 
     name = 'kraken'
 
-    quoteOrder = ['USD', 'USDT', 'USDC']
+    quoteCurrencies = ['USD', 'USDT', 'USDC']
+
+    tickers = {BTC: 'XBT', DOGE: 'XDG'}
 
     /**
      * Kraken always answers {error: [], result: {...}}; a non-empty error list is a failure.

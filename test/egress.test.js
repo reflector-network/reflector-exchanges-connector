@@ -6,7 +6,7 @@ const {default: axios} = require('axios')
 const PriceProviderBase = require('../src/providers/price-provider-base')
 const RequestError = require('../src/providers/request-error')
 const Pair = require('../src/models/pair')
-const {getAsset} = require('../src/assets-cache')
+const Asset = require('../src/models/asset')
 const {fetchMarketTradesData, mergeMarketsTradesData, ensureMarketLoaded} = require('../src')
 
 class TestProvider extends PriceProviderBase {
@@ -302,6 +302,8 @@ describe('a node with no usable gateway loses the tick cleanly', () => {
     class RequestingProvider extends PriceProviderBase {
         name = 'requesting'
 
+        quoteCurrencies = ['USDT']
+
         __loadMarkets(timeout) {
             return this.__makeRequest(`${baseUrl}/markets`, {timeout}).then(response => response.data)
         }
@@ -316,7 +318,7 @@ describe('a node with no usable gateway loses the tick cleanly', () => {
         requesting.markets = ['BTCUSDT']
         PriceProviderBase.setGateway(['http://user:TOPSECRET@'], 'key')
 
-        const pair = new Pair(getAsset('USD'), getAsset('BTC'))
+        const pair = new Pair(new Asset('USD'), new Asset('BTC'))
         const market = requesting.getSymbolInfo(pair)
         const tradesData = await fetchMarketTradesData(requesting, pair, market, 1700000000, 1, 2, 1000)
         expect(tradesData).toBeNull() //every attempt failed

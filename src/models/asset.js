@@ -1,13 +1,11 @@
 class Asset {
     /**
      * @param {string} name - asset name
-     * @param {string[]} alias - asset alias
      */
-    constructor(name, alias) {
+    constructor(name) {
+        if (!name)
+            throw new Error('Asset name is required')
         this.name = name
-        this.alias = alias
-        if (this.alias.indexOf(this.name) < 0)
-            this.alias.push(this.name)
     }
 
     /**
@@ -15,11 +13,6 @@ class Asset {
      * @readonly
      */
     name
-    /**
-     * @type {string[]}
-     * @readonly
-     */
-    alias
 }
 
 module.exports = Asset

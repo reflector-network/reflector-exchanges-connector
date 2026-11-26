@@ -10,14 +10,13 @@ const CryptoComPriceProvider = require('./providers/cryptocom-price-provider')
 const KucoinPriceProvider = require('./providers/kucoin-price-provider')
 const BitgetPriceProvider = require('./providers/bitget-price-provider')
 const WhitebitPriceProvider = require('./providers/whitebit-price-provider')
+const Asset = require('./models/asset')
 const Pair = require('./models/pair')
 const TradeData = require('./models/trade-data')
-const {getAsset} = require('./assets-cache')
 const PriceProviderBase = require('./providers/price-provider-base')
 const RequestError = require('./providers/request-error')
 
 /**
- * @typedef {import('./models/asset')} Asset
  * @typedef {import('./models/trade-data')} TradeData
  * @typedef {import('./providers/price-provider-base')} PriceProviderBase
  * @typedef {import('./providers/price-provider-base').Market} Market
@@ -89,12 +88,8 @@ const supportedProviders = [
  * @returns {Pair[]}
  */
 function getPairs(assets, baseAsset) {
-    const pairs = []
-    const base = getAsset(baseAsset)
-    assets = assets.map(asset => getAsset(asset))
-    for (const asset of assets)
-        pairs.push(new Pair(base, asset))
-    return pairs
+    const base = new Asset(baseAsset)
+    return assets.map(asset => new Pair(base, new Asset(asset)))
 }
 
 /**

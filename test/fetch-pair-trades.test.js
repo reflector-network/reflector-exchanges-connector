@@ -2,10 +2,10 @@
 const TradeData = require('../src/models/trade-data')
 const Pair = require('../src/models/pair')
 const RequestError = require('../src/providers/request-error')
-const {getAsset} = require('../src/assets-cache')
+const Asset = require('../src/models/asset')
 const ExchangesPriceProvider = require('../src')
 
-const pair = new Pair(getAsset('USD'), getAsset('BTC'))
+const pair = new Pair(new Asset('USD'), new Asset('BTC'))
 const start = 1700000000
 
 /**

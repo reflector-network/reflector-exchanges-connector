@@ -10,6 +10,9 @@ const maxDeadline = 10000
 const maxBodyBytes = 5 * 1024 * 1024
 const defaultAgentOptions = {keepAlive: true, maxSockets: 50, noDelay: true}
 
+//the one asset name with a meaning of its own: each provider says what stands for it (`quoteCurrencies`)
+const dollar = 'USD'
+
 //only a 2xx is a success; used for both the client defaults and the per-request options so a provider cannot loosen it
 const acceptedStatus = status => status >= 200 && status < 300
 
@@ -280,12 +283,18 @@ class PriceProviderBase {
     cachedMarkets
 
     /**
-     * Quote currencies to try on this exchange, most liquid first. It orders the aliases of the pair's base asset
-     * (for USD: USD, USDT and USDC); aliases it does not list follow in glossary order.
+     * What stands for the dollar on this exchange, most liquid first: a pair's `USD` is tried as each of them in turn.
      * @type {string[]}
      * @readonly
      */
-    quoteOrder = []
+    quoteCurrencies = []
+
+    /**
+     * The exchange's own ticker for an asset, by asset name; an asset without an entry trades under its own name.
+     * @type {Object<string, string>}
+     * @readonly
+     */
+    tickers = {}
 
     /**
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
@@ -416,26 +425,32 @@ class PriceProviderBase {
     }
 
     /**
-     * Markets the exchange has for a pair, at most one per quote currency, in `quoteOrder`. For each quote currency a
-     * direct market is preferred over an inverted one, and the asset's aliases are tried in glossary order. A quote
-     * currency the asset itself trades as is skipped, so an asset is never priced against itself. The result is cached
-     * until the market list reloads; the list reloads in the same 6-hour window on every node, so every node resolves
-     * the same markets.
-     * @param {Pair} pair - pair to resolve; its base asset supplies the quote currencies
+     * Markets the exchange has for a pair, at most one per quote currency, in `quoteCurrencies` order. An asset is
+     * looked up under one name only: its own, or the exchange's ticker for it. `USD` is tried as each quote currency;
+     * when the pair's other asset is itself a quote currency (USDT, USDC), as `USD` only, so a dollar stablecoin is
+     * priced against dollars and never against another stablecoin. For each quote currency a direct market is
+     * preferred over an inverted one. The result is cached until the market list reloads; the list reloads in the same
+     * 6-hour window on every node, so every node resolves the same markets.
+     * @param {Pair} pair - pair to resolve
      * @returns {Market[]}
      */
     getMarkets(pair) {
         const cached = this.cachedMarkets[pair.name]
         if (cached !== undefined)
             return cached
+        const base = pair.base.name
+        const asset = pair.quote.name
         const markets = []
-        if (pair.base.name !== pair.quote.name) {
-            for (const currency of this.__orderQuoteCurrencies(pair.base.alias)) {
-                if (pair.quote.alias.includes(currency))
-                    continue
-                const market = this.__findMarket([currency], pair.quote.alias) || this.__findMarket(pair.quote.alias, [currency], true)
-                if (market)
-                    markets.push(market)
+        if (base !== asset) {
+            for (const baseName of this.__marketNames(base, asset)) {
+                for (const assetName of this.__marketNames(asset, base)) {
+                    const direct = this.__formatSymbol(baseName, assetName)
+                    const inverted = this.__formatSymbol(assetName, baseName)
+                    if (this.markets.includes(direct))
+                        markets.push({symbol: direct, inversed: false})
+                    else if (this.markets.includes(inverted))
+                        markets.push({symbol: inverted, inversed: true})
+                }
             }
         }
         return this.cachedMarkets[pair.name] = markets
@@ -450,38 +465,23 @@ class PriceProviderBase {
     }
 
     /**
-     * @param {string[]} aliases - aliases of the pair's base asset
-     * @returns {string[]} the aliases `quoteOrder` lists, in its order, then the others in glossary order
+     * Names are compared exactly as passed, so `usdt` is not `USDT` here, and nothing is normalised. Some providers
+     * fold case when they build a symbol, so there a differently cased name still reaches the asset's markets while
+     * the rules that go by name do not recognise it: callers pass names in their usual spelling.
+     * @param {string} name - one asset of a pair
+     * @param {string} other - the pair's other asset
+     * @returns {string[]} the names the asset is tried under on this exchange
      * @private
      */
-    __orderQuoteCurrencies(aliases) {
-        return [
-            ...this.quoteOrder.filter(currency => aliases.includes(currency)),
-            ...aliases.filter(currency => !this.quoteOrder.includes(currency))
-        ]
+    __marketNames(name, other) {
+        if (name !== dollar) //own entries only: a name such as `constructor` must not resolve to an inherited member
+            return [Object.hasOwn(this.tickers, name) ? this.tickers[name] : name]
+        return this.quoteCurrencies.includes(other) ? [dollar] : this.quoteCurrencies
     }
 
     /**
-     * @param {string[]} baseAliases - aliases for the market's base side
-     * @param {string[]} quoteAliases - aliases for the market's quote side
-     * @param {boolean} [inversed] - is pair inversed
-     * @returns {Market|null} the first listed market, base aliases in the outer loop
-     * @private
-     */
-    __findMarket(baseAliases, quoteAliases, inversed = false) {
-        for (const alias of baseAliases) {
-            for (const quoteAlias of quoteAliases) {
-                const symbol = this.__formatSymbol(alias, quoteAlias)
-                if (this.markets.includes(symbol))
-                    return {symbol, inversed}
-            }
-        }
-        return null
-    }
-
-    /**
-     * @param {string} base - base asset symbol alias
-     * @param {string} quote - quote asset symbol alias
+     * @param {string} base - name of the market's base side
+     * @param {string} quote - name of the market's quote side
      * @returns {string}
      * @protected
      */

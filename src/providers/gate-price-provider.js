@@ -11,7 +11,7 @@ class GatePriceProvider extends PriceProviderBase {
 
     name = 'gate'
 
-    quoteOrder = ['USDT', 'USDC', 'USD']
+    quoteCurrencies = ['USDT', 'USDC', 'USD']
 
     /**
      * Gate answers errors with an object {label, message} where a list is expected.

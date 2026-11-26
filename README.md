@@ -30,14 +30,18 @@ Market lists refresh in 6-hour wall-clock windows so all nodes reload after the 
 
 ## Market selection
 
-Each provider tries its quote currencies in its own order (`quoteOrder`), most liquid first:
+An asset is looked up under one name only: its own, or the exchange's ticker for it (`tickers`: Kraken trades BTC as `XBT` and DOGE as `XDG`). It is never read from a market of another asset. Names are compared exactly as passed, so pass them in their usual spelling (`USDT`, not `usdt`): some providers fold case when they build a symbol, and there a differently cased name would still reach the asset's markets while the rules that go by name would not recognise it.
+
+`USD` is the one name that stands for several. Each provider tries it as its quote currencies, in its own order (`quoteCurrencies`), most liquid first:
 
 | Providers | Order |
 | --- | --- |
 | Binance, Bitget, Bybit, Gate, KuCoin, OKX, WhiteBIT | USDT, USDC, USD |
 | Bitstamp, Coinbase, Crypto.com, Kraken | USD, USDT, USDC |
 
-The order applies to the aliases of the base asset. Aliases it does not list follow in glossary order, so a base asset other than USD keeps its glossary order. `getMarkets(pair)` returns at most one market per quote currency, in that order. For each quote currency a direct market is preferred over an inverted one, and the asset's aliases are tried in glossary order. A quote currency the asset itself trades as is skipped, so an asset is never priced against itself. `getSymbolInfo(pair)` is the first of them.
+When the pair's other asset is itself one of those quote currencies (USDT, USDC), `USD` is tried as `USD` only: a dollar stablecoin is priced against dollars and never against another stablecoin, and an exchange without that market has no market for it. `USD` is treated the same way on either side of the pair. A base asset other than `USD` is matched under its own name.
+
+`getMarkets(pair)` returns at most one market per quote currency, in that order. For each quote currency a direct market is preferred over an inverted one. `getSymbolInfo(pair)` is the first of them.
 
 `options.marketMode` decides how many of those markets a provider reads:
 
@@ -51,10 +55,6 @@ Any other value throws. Every node must use the same mode, since it changes the 
 `batchSize` counts requests, not pairs, and a pair without a market (or an identity pair) is answered without a request, so it takes no slot. Each batch's requests are sent at once. A provider's batches start at least `batchDelay` apart, also across calls, so a call that follows another one right away, or runs next to it, waits its turn; nothing waits after a call's last batch. `reflector-node` passes its number of gateways as `batchSize` and 1.5 s as `batchDelay`, and gateways rotate per exchange host, so each gateway sends each exchange about one request per 1.5 s.
 
 `combine` mode, with up to three markets per pair, takes up to three times as many batches as `first` mode. `reflector-node` estimates its fetch timeout from the number of pairs, so turning `combine` on there also needs that estimate to count markets.
-
-## Asset aliases
-
-`src/assets-glossary.json` maps `USD` to `USD`, `USDT` and `USDC` and `EURC` to `EUR`, `EURC` and `EURT`.
 
 ## Tests
 
