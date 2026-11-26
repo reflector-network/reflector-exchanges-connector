@@ -13,6 +13,9 @@ class GatePriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
+    //no market for USDT against USD here; see "Market selection" in the README
+    ownDollarIsOne = true
+
     /**
      * Gate answers errors with an object {label, message} where a list is expected.
      * @param {any} data - response payload

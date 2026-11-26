@@ -330,7 +330,7 @@ class PriceProviderBase {
     getTradesData(pair, timestamp, timeframe, count, timeout = 3000, market) {
         if (count < 1)
             throw new Error('Count should be greater than 0')
-        if (pair.base.name === pair.quote.name)
+        if (pair.base.name === pair.quote.name || this.__isOwnDollar(pair))
             return Array.from({length: count}, (_, i) => new TradeData({
                 ts: timestamp + i * timeframe * 60,
                 volume: 1,
@@ -344,6 +344,36 @@ class PriceProviderBase {
         if (!market)
             return this.__processKlines([], timestamp, false, timeframe, count)
         return this.__getTradeData(market, timestamp, timeframe, count, timeout)
+    }
+
+    /**
+     * True on an exchange that has no market for its first quote currency against `USD` and reports that coin as
+     * exactly 1 instead (see `__isOwnDollar`). Exchanges are named one by one, so the set of exchanges that answer a
+     * constant changes only with the code, never because some exchange delisted or halted a market.
+     * @type {boolean}
+     * @readonly
+     */
+    ownDollarIsOne = false
+
+    /**
+     * Every other price on an exchange whose first quote currency is a stablecoin is read as if that coin were worth
+     * one dollar, so an exchange named by `ownDollarIsOne` reports the coin as exactly 1. A market for the coin
+     * against `USD` in the market list switches that off: the coin is then never reported as 1.
+     * @param {Pair} pair - pair to check
+     * @returns {boolean} true on a named exchange for a pair of `USD` and its first quote currency, in either order,
+     * when that currency is not `USD` itself and the loaded market list has no market between the two
+     * @private
+     */
+    __isOwnDollar(pair) {
+        const [own] = this.quoteCurrencies
+        if (!this.ownDollarIsOne || !own || own === dollar)
+            return false
+        if (this.markets.length === 0) //the list did not load: nothing is known about the exchange's markets
+            return false
+        const names = [pair.base.name, pair.quote.name]
+        if (!names.includes(dollar) || !names.includes(own))
+            return false
+        return !this.markets.includes(this.__formatSymbol(dollar, own)) && !this.markets.includes(this.__formatSymbol(own, dollar))
     }
 
     /**

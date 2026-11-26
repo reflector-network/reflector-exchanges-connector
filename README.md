@@ -43,6 +43,8 @@ When the pair's other asset is itself one of those quote currencies (USDT, USDC)
 
 `getMarkets(pair)` returns at most one market per quote currency, in that order. For each quote currency a direct market is preferred over an inverted one. `getSymbolInfo(pair)` is the first of them.
 
+KuCoin and Gate have no market for USDT, their first quote currency, against `USD`, and their other prices are already read as if USDT were worth one dollar. These two (`ownDollarIsOne`) therefore report USDT as exactly 1: the identity candle (volume 1, quote volume 1), which costs no request. When the exchange's market list does have a market for the coin against `USD`, the coin is never reported as 1, and a market list that did not load answers nothing. No other exchange and no other coin is treated this way. The two exchanges are named in the code, so the set of exchanges that answer a constant does not change when an exchange delists or halts a market.
+
 `options.marketMode` decides how many of those markets a provider reads:
 
 - `first` (default): only the first market, one request per pair.
