@@ -13,9 +13,6 @@ class BitgetPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
-    //see "Assets a provider does not price" in the README
-    skip = ['USDT', 'USDC']
-
     /**
      * Bitget answers {code, msg, data}; any code other than '00000' is a failure.
      * @param {any} data - response payload

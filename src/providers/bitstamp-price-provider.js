@@ -13,9 +13,6 @@ class BitstampPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USD', 'USDT', 'USDC']
 
-    //see "Assets a provider does not price" in the README
-    skip = ['USDC', 'EURC']
-
     /**
      * Bitstamp answers errors with an object {code, errors: [{message}]}.
      * @param {any} data - response payload

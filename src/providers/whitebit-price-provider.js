@@ -23,9 +23,6 @@ class WhitebitPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
-    //see "Assets a provider does not price" in the README
-    skip = ['USDT', 'USDC']
-
     /**
      * WhiteBIT answers errors with {success: false, message}.
      * @param {any} data - response payload

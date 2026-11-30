@@ -297,14 +297,6 @@ class PriceProviderBase {
     tickers = {}
 
     /**
-     * Assets this exchange gives no dollar price for although it lists a market: the market is too quiet to count as a
-     * source. See "Assets a provider does not price" in the README for what puts an asset on the list.
-     * @type {string[]}
-     * @readonly
-     */
-    skip = []
-
-    /**
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
      * @returns {Promise<void>}
      */
@@ -479,7 +471,7 @@ class PriceProviderBase {
         const base = pair.base.name
         const asset = pair.quote.name
         const markets = []
-        if (base !== asset && !this.__isSkipped(base, asset)) {
+        if (base !== asset) {
             for (const baseName of this.__marketNames(base, asset)) {
                 for (const assetName of this.__marketNames(asset, base)) {
                     const direct = this.__formatSymbol(baseName, assetName)
@@ -515,17 +507,6 @@ class PriceProviderBase {
         if (name !== dollar) //own entries only: a name such as `constructor` must not resolve to an inherited member
             return [Object.hasOwn(this.tickers, name) ? this.tickers[name] : name]
         return this.quoteCurrencies.includes(other) ? [dollar] : this.quoteCurrencies
-    }
-
-    /**
-     * @param {string} base - the pair's base asset
-     * @param {string} asset - the pair's priced asset
-     * @returns {boolean} true for a pair of `USD` and an asset on the `skip` list, whichever side `USD` is on; the
-     * asset's markets against anything else are not affected
-     * @private
-     */
-    __isSkipped(base, asset) {
-        return (base === dollar && this.skip.includes(asset)) || (asset === dollar && this.skip.includes(base))
     }
 
     /**
