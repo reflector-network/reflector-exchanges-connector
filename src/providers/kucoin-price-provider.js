@@ -13,9 +13,6 @@ class KucoinPriceProvider extends PriceProviderBase {
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
 
-    //no market for USDT against USD here; see "Market selection" in the README
-    ownDollarIsOne = true
-
     /**
      * KuCoin answers {code, data}; any code other than '200000' is a failure, sent with {code, msg}.
      * @param {any} data - response payload
