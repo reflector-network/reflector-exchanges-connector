@@ -1,6 +1,6 @@
 /*eslint-disable no-undef */
 const TradeData = require('../src/models/trade-data')
-const {getRate, convertCandles, formatRate} = require('../src/conversion')
+const {getRate, convertCandles, formatRate, describeRate} = require('../src/conversion')
 
 const start = 1700000000
 //amounts are in units of 0.0000001, as TradeData holds them
@@ -82,5 +82,20 @@ describe('the rate for the log', () => {
         expect(formatRate(28600000n, 30000000n)).toBe('0.9533333')
         expect(formatRate(1n, 1n)).toBe('1.0000000')
         expect(formatRate(21n, 20n)).toBe('1.0500000')
+    })
+})
+
+describe('the text of the log line', () => {
+    const route = symbols => symbols.map(symbol => ({market: {symbol}}))
+    test('a rate with the markets it came from', () => {
+        const candles = new Map([['USDC-USDT', [candle(9500000000n, 10000000000n)]], ['USDT-USD', [candle(5n, 5n)]]])
+        expect(describeRate(route(['USDT-USD']), candles, start)).toEqual({outcome: 'rate', text: '1.0000000 (USDT-USD)'})
+        expect(describeRate(route(['USDC-USDT', 'USDT-USD']), candles, start)).toEqual({outcome: 'rate', text: '0.9500000 (USDC-USDT, USDT-USD)'})
+    })
+    test('the three cases without a rate', () => {
+        expect(describeRate(null, new Map(), start)).toEqual({outcome: 'no rate market', text: 'no rate market'})
+        expect(describeRate(route(['USDTUSD']), new Map([['USDTUSD', [candle(0n, 0n)]]]), start)).toEqual({outcome: 'no trade', text: 'no trade (USDTUSD)'})
+        expect(describeRate(route(['USDTUSD']), new Map(), start)).toEqual({outcome: 'blank', text: 'blank (USDTUSD)'})
+        expect(describeRate(route(['USDTUSD']), new Map([['USDTUSD', null]]), start)).toEqual({outcome: 'blank', text: 'blank (USDTUSD)'})
     })
 })

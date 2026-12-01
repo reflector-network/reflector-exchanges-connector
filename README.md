@@ -26,6 +26,8 @@ A provider cannot loosen these limits: per-request `maxRedirects`, `maxContentLe
 
 The whole fetch has a 45 s limit (`options.deadline`, in milliseconds). When it runs out, `getPriceData` returns what has answered; every pair still running gets the same zero-volume candles as a failed request, and a warning names the exchange and how many pairs were left out. In `combine` mode a pair is still running until all of its markets have answered. No new batch or retry starts after the limit. So an exchange that hangs or fails slowly costs only its own data, and the other exchanges' data still reaches the node in time.
 
+The amounts of a market priced in USDT or USDC are dollars after the conversion (see "Dollar conversion"), so a figure looks the same whether it was converted or not.
+
 Market lists refresh in 6-hour wall-clock windows so all nodes reload after the same boundary and select the same markets for a pair.
 
 ## Market selection
@@ -50,9 +52,59 @@ When the pair's other asset is itself one of those quote currencies (USDT, USDC)
 
 Any other value throws. Every node must use the same mode, since it changes the volumes the node reports. A failed market is logged with its symbol.
 
+## Dollar conversion
+
+A market priced in USDT or USDC reports its amounts in that coin. The connector turns them into dollars with the rate of the same exchange, so each exchange is converted with its own rate. A market priced in dollars is not converted. Only the pairs against `USD` are converted; any other base asset is left as it is.
+
+The rate comes from the exchange's own market of the coin against dollars (`USDTUSD` on Binance, `USDT-USD` on OKX). For a minute, the rate is the dollars of that market's candle over its coins. It is never rounded into a number first: the conversion multiplies the amounts as whole numbers (`BigInt`, in units of 0.0000001) and divides once at the end, rounding down. A rate in two steps is one expression with one division, not two conversions in a row. No `Number` is used, so every node gets the same figure to the last digit.
+
+Some exchanges have no market of their own for USDC. With two steps, the connector then goes through the market between the two coins and the other coin's market against dollars: USDC to USDT, then USDT to dollars. The route is chosen from the market list only, so it does not change when a market is quiet for a minute. An exchange with a direct market never falls back to two steps.
+
+The routes as the market lists stood on 2026-11-26:
+
+| Exchange | USDT | USDC |
+| --- | --- | --- |
+| Binance, Bitget, WhiteBIT | Direct | Direct |
+| Bybit, OKX | Direct | Two steps |
+| Kraken, Bitstamp | Direct | Direct |
+| Coinbase | Direct | Two steps |
+| Crypto.com | Direct | Two steps if it lists a USDT/USDC market (not checked), else none |
+| KuCoin, Gate | None | None |
+
+There are three cases without a rate. The amounts are then reported as they are, as dollars, except in the last case:
+
+- **No rate market:** the exchange has no route for the coin.
+- **No trade:** a market of the route had no trade in that minute. That minute is counted as dollars.
+- **Blank:** a request of the route failed, or its candle for the minute is unconfirmed, or it was still running when the fetch limit came. The markets it converts are reported with zero volume for that minute, and they are not requested when the failure is already known. Counting them as dollars could publish a wrong price.
+
+`options.conversionSteps` sets how far the connector goes:
+
+- `0`: no conversion; USDT and USDC are read as dollars and no rate is requested.
+- `1`: only the coin's own market against dollars; a coin without one has no rate market.
+- `2` (default): the own market, or else the route through the other coin.
+
+Any other value throws. Every node must use the same value, since it changes the volumes the node reports. `reflector-node` passes nothing, so a node runs the default of the connector version it installed.
+
+The route's markets are requested first, in the first batch or batches, before the markets they convert, and a market that is both a rate market and an asset's market is requested once. Nothing waits for them: a slow rate request holds back only the pairs it converts. A pair whose rate is still running at the fetch limit is left blank, like any pair still running. Rate requests get the same retries as any market.
+
+Once per minute of a fetch, after the exchanges have answered, the connector logs one line with the minute (`ts`, the start of the minute, in seconds, as the candles carry it) and, for each exchange that needed a rate, what each coin used. It is written with `console.warn` when any coin is blank, otherwise with `console.info`. No line is written when no exchange needed a rate. The rate in the line is for reading only; nothing computes with it. An exchange that failed as a whole is left out. The four texts:
+
+```
+{msg: 'Dollar conversion', ts: 1700000000, rates: {
+    binance: {USDT: '0.9500000 (USDTUSD)'},
+    okx: {USDC: '0.9500000 (USDC-USDT, USDT-USD)'},
+    kucoin: {USDT: 'no rate market'},
+    bybit: {USDT: 'no trade (USDTUSD)'},
+    kraken: {USDT: 'blank (USDTUSD)'}}}
+```
+
+The rate has 7 decimals, rounded down, and names the markets it came from. With the `blank` text in it, the line is a warning. For a rate in two steps, `no trade` and `blank` list both markets, the market between the two coins first, and do not say which of the two had no trade or failed.
+
 ## Batches
 
-`batchSize` counts requests, not pairs, and a pair without a market (or an identity pair) is answered without a request, so it takes no slot. Each batch's requests are sent at once. A provider's batches start at least `batchDelay` apart, also across calls, so a call that follows another one right away, or runs next to it, waits its turn; nothing waits after a call's last batch. `reflector-node` passes its number of gateways as `batchSize` and 1.5 s as `batchDelay`, and gateways rotate per exchange host, so each gateway sends each exchange about one request per 1.5 s.
+`batchSize` counts requests, not pairs, and a pair without a market (or an identity pair) is answered without a request, so it takes no slot. The requests of a batch are sent at once, and a batch waits for its asset requests only: a rate request of the route can still be running beside the next batch. A provider's batches start at least `batchDelay` apart, also across calls, so a call that follows another one right away, or runs next to it, waits its turn; nothing waits after a call's last batch. `reflector-node` passes its number of gateways as `batchSize` and 1.5 s as `batchDelay`, and gateways rotate per exchange host, so each gateway sends each exchange about one request per 1.5 s.
+
+A market that two requested assets resolve to is requested once. The markets of the rate routes (see "Dollar conversion") head an exchange's request list, so they go out before the markets they convert, in its first batch or batches.
 
 `combine` mode, with up to three markets per pair, takes up to three times as many batches as `first` mode. `reflector-node` estimates its fetch timeout from the number of pairs, so turning `combine` on there also needs that estimate to count markets.
 

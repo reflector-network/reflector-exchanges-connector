@@ -86,4 +86,18 @@ describe('index', () => {
             }
         }
     }, 30000)
+
+    it('the default exchanges resolve their rate routes', async () => {
+        const {getRoute} = require('../src/conversion')
+        const expected = {
+            binance: [1, 1], bitget: [1, 1], whitebit: [1, 1], kraken: [1, 1], bitstamp: [1, 1],
+            bybit: [1, 2], okx: [1, 2], coinbase: [1, 2], kucoin: [0, 0]
+        }
+        for (const [name, lengths] of Object.entries(expected)) {
+            const provider = ExchangesPriceProvider.providers.find(p => p.name === name)
+            await provider.loadMarkets(10000)
+            const found = ['USDT', 'USDC'].map(coin => getRoute(provider, coin, 2)?.length ?? 0)
+            expect([name, ...found]).toEqual([name, ...lengths])
+        }
+    }, 60000)
 })

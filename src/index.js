@@ -15,7 +15,7 @@ const Pair = require('./models/pair')
 const TradeData = require('./models/trade-data')
 const PriceProviderBase = require('./providers/price-provider-base')
 const RequestError = require('./providers/request-error')
-const {convertCandles, getRoute, stablecoins} = require('./conversion')
+const {convertCandles, getRoute, describeRate, stablecoins} = require('./conversion')
 
 /**
  * @typedef {import('./models/trade-data')} TradeData
@@ -489,6 +489,42 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
     return true
 }
 
+/**
+ * Writes one line per minute with the rate each exchange used for each coin, or why it had none. For reading only.
+ * Reads the exchanges' state as it is, so it must run in the same synchronous step as the matrix is built from.
+ * @param {Array<{provider: PriceProviderBase, conversion: {routes: Map, candles: Map}, failed: boolean}>} providersData - the exchanges after the wait
+ * @param {number} from - first candle timestamp in seconds
+ * @param {number} period - timeframe in minutes
+ * @param {number} count - number of candles
+ * @returns {void}
+ */
+function logConversion(providersData, from, period, count) {
+    for (let i = 0; i < count; i++) {
+        //the line is for reading only: a failure of one minute's line costs neither the other lines nor the fetched data
+        try {
+            const ts = from + i * period * 60
+            const rates = {}
+            let blank = false
+            for (const {provider, conversion, failed} of providersData) {
+                if (failed || conversion.routes.size === 0)
+                    continue
+                const coins = {}
+                for (const [coin, route] of conversion.routes) {
+                    const {outcome, text} = describeRate(route, conversion.candles, ts)
+                    coins[coin] = text
+                    if (outcome === 'blank')
+                        blank = true
+                }
+                rates[provider.name] = coins
+            }
+            if (Object.keys(rates).length > 0)
+                console[blank ? 'warn' : 'info']({msg: 'Dollar conversion', ts, rates})
+        } catch (error) {
+            console.warn(`Dollar conversion line failed: ${failureReason(error)}`)
+        }
+    }
+}
+
 class ExchangesPriceProvider {
     /**
      * Gets aggregated prices from multiple providers
@@ -536,6 +572,8 @@ class ExchangesPriceProvider {
             return providerData
         })
         await settleBefore(Promise.all(providersData.map(p => p.done)), deadlineAt)
+        //nothing awaits from here on: the line shows the state the matrix is built from
+        logConversion(providersData, from, period, count)
         //dense matrix: every timestamp has assets.length slots even when a pair or a provider produced nothing
         const tradesData = Array.from({length: count}, () => pairs.map(() => []))
         for (const {provider, slots, failed} of providersData) {

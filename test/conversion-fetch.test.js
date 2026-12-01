@@ -315,3 +315,61 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
         expect(failures()).toEqual(['Failed to get data for USD/USDT (USDTUSD) from binance: unknown error'])
     })
 })
+
+describe('the log line of the dollar conversion', () => {
+    const line = (level, ts) => console[level].mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
+    test('one line per minute with each exchange\'s rate', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'])
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(line('info', start)).toEqual({msg: 'Dollar conversion', ts: start, rates: {binance: {USDT: '0.9500000 (USDTUSD)'}}})
+        expect(line('info', start + 60).rates.binance.USDT).toBe('1.0000000 (USDTUSD)')
+    })
+    test('a rate in two steps names both markets', async () => {
+        stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
+        await getPriceData(['EURC'], {sources: ['okx']})
+        expect(line('info', start).rates).toEqual({okx: {USDC: '0.9500000 (USDC-USDT, USDT-USD)'}})
+    })
+    test('no rate market and no trade are information', async () => {
+        stubBinance(['BTCUSDT'])
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(line('info', start).rates.binance.USDT).toBe('no rate market')
+        console.info.mockClear()
+        stubBinance(['USDTUSD', 'BTCUSDT'], {...binance, USDTUSD: [binanceKline(start, '0', '0'), binanceKline(start + 60, '1000', '950')]})
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(line('info', start).rates.binance.USDT).toBe('no trade (USDTUSD)')
+        expect(line('warn', start)).toBeUndefined()
+    })
+    test('a failed rate request is a warning', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], {...binance, USDTUSD: new RequestError('api.binance.com', {status: 400})})
+        await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 50})
+        expect(line('warn', start).rates.binance.USDT).toBe('blank (USDTUSD)')
+        expect(line('info', start)).toBeUndefined()
+    })
+    test('a rate request still running at the limit is logged as blank', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], binance, {USDTUSD: 400})
+        await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 150})
+        await settled(exchange)
+        expect(line('warn', start).rates.binance.USDT).toBe('blank (USDTUSD)')
+    })
+    test('a failure of the line costs no figure', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'])
+        console.info.mockImplementationOnce(() => {
+            throw new Error('log failed')
+        })
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(console.warn).toHaveBeenCalledWith('Dollar conversion line failed: log failed')
+        //the other minute's line is still written
+        expect(line('info', start + 60).rates.binance.USDT).toBe('1.0000000 (USDTUSD)')
+    })
+    test('nothing to convert, no line', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'])
+        await getPriceData(['BTC'], {sources: ['binance'], conversionSteps: 0})
+        expect(line('info', start)).toBeUndefined()
+        expect(line('warn', start)).toBeUndefined()
+        stubBinance(['USDTUSD', 'BTCUSD'])
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(line('info', start)).toBeUndefined()
+        expect(line('warn', start)).toBeUndefined()
+    })
+})

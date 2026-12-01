@@ -108,4 +108,19 @@ function getRoute(provider, coin, steps) {
     return [{pair: cross, market: crossMarket}, {pair: otherOwn, market: otherMarket}]
 }
 
-module.exports = {getRate, convertCandles, formatRate, getRoute, stablecoins}
+/**
+ * What the log says for one coin on one exchange in one minute
+ * @param {Route|null} route - the coin's route, null when the exchange has none
+ * @param {Map<string, TradeData[]|null>} candles - the route markets that have answered, by symbol
+ * @param {number} ts - the minute, in seconds
+ * @return {{outcome: string, text: string}} the outcome of getRate and its text; for the log only
+ */
+function describeRate(route, candles, ts) {
+    const rate = getRate(route && route.map(leg => candles.get(leg.market.symbol)), ts)
+    const symbols = route ? route.map(leg => leg.market.symbol).join(', ') : ''
+    const text = rate.outcome === 'rate' ? `${formatRate(rate.numerator, rate.denominator)} (${symbols})` :
+        rate.outcome === 'no rate market' ? rate.outcome : `${rate.outcome} (${symbols})`
+    return {outcome: rate.outcome, text}
+}
+
+module.exports = {getRate, convertCandles, formatRate, getRoute, describeRate, stablecoins}
