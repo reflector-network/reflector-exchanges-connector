@@ -1,0 +1,317 @@
+/*eslint-disable no-undef */
+const ExchangesPriceProvider = require('../src')
+const RequestError = require('../src/providers/request-error')
+const {start, stubExchange, getPriceData, binanceKline, okxKline} = require('./stub-exchange')
+
+//BTC: 2 BTC for 200,000 USDT, then 1 BTC for 100,000 USDT. USDT: 0.95 dollars, then exactly 1 dollar
+const binance = {
+    USDTUSD: [binanceKline(start, '1000', '950'), binanceKline(start + 60, '1000', '1000')],
+    BTCUSDT: [binanceKline(start, '2', '200000'), binanceKline(start + 60, '1', '100000')],
+    BTCUSD: [binanceKline(start, '0.25', '25'), binanceKline(start + 60, '0', '0')],
+    ETHUSD: [binanceKline(start, '1', '3000'), binanceKline(start + 60, '1', '3000')],
+    BTCEURC: [binanceKline(start, '1', '90000'), binanceKline(start + 60, '1', '90000')]
+}
+//EURC: 100 EURC for 120 USDC. USDC: 1,000 USDC for 950 USDT. USDT: exactly 1 dollar
+const okx = {
+    'EURC-USDC': [okxKline(start, '100', '120', true), okxKline(start + 60, '100', '120', true)],
+    'USDC-USDT': [okxKline(start, '1000', '950', true), okxKline(start + 60, '1000', '950', true)],
+    'USDT-USD': [okxKline(start, '500', '500', true), okxKline(start + 60, '500', '500', true)],
+    'BTC-USDT': [okxKline(start, '2', '200000', true), okxKline(start + 60, '1', '100000', true)]
+}
+
+/**
+ * @param {object} klines - answers by symbol; an Error is thrown
+ * @param {object} [delays] - milliseconds to wait before answering, by symbol
+ * @returns {Function}
+ */
+function answers(klines, delays = {}) {
+    return async symbol => {
+        if (delays[symbol])
+            await new Promise(resolve => setTimeout(resolve, delays[symbol]))
+        if (klines[symbol] instanceof Error)
+            throw klines[symbol]
+        return klines[symbol]
+    }
+}
+const stubBinance = (markets, klines = binance, delays) => stubExchange('binance', markets, answers(klines, delays))
+const stubOkx = (markets, klines = okx) => stubExchange('okx', markets, async symbol => ({code: '0', data: await answers(klines)(symbol)}))
+const volumes = (matrix, assetIndex = 0) => matrix.map(slot => slot[assetIndex][0].volume)
+const coins = (matrix, assetIndex = 0) => matrix.map(slot => slot[assetIndex][0].quoteVolume)
+//every figure of the matrix: [volume, quoteVolume] of each trade, per asset, per slot
+const figures = matrix => matrix.map(slot => slot.map(trades => trades.map(trade => [trade.volume, trade.quoteVolume])))
+
+/**
+ * Waits until every stubbed request has answered and what follows the answer has run, so that nothing of a test is
+ * left running into the next one
+ * @param {{provider: object}} exchange - the stubbed exchange
+ * @returns {Promise<void>}
+ */
+async function settled(exchange) {
+    await Promise.allSettled(exchange.provider.__makeRequest.mock.results.map(result => result.value))
+    //what follows an answer runs in promise callbacks only, which all run before the next turn of the event loop
+    await new Promise(resolve => setImmediate(resolve))
+}
+
+/**
+ * @returns {{promise: Promise<void>, resolve: Function}} a promise and the function that resolves it
+ */
+function deferred() {
+    let resolve
+    const promise = new Promise(done => {
+        resolve = done
+    })
+    return {promise, resolve}
+}
+
+beforeEach(() => {
+    for (const level of ['debug', 'info', 'warn'])
+        jest.spyOn(console, level).mockImplementation(() => {})
+})
+afterEach(() => {
+    jest.restoreAllMocks()
+})
+
+describe('the fetch converts USDT and USDC amounts to dollars', () => {
+    test('a USDT-priced market is converted with the exchange\'s own rate, minute by minute', async () => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(coins(matrix)).toEqual([20000000n, 10000000n])
+        expect(requested).toEqual(['USDTUSD', 'BTCUSDT'])
+        expect(matrix[0]).toHaveLength(1)
+    })
+
+    test('USDT asked for as an asset is requested once and reported as it is', async () => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const matrix = await getPriceData(['BTC', 'USDT'], {sources: ['binance']})
+        expect(requested).toEqual(['USDTUSD', 'BTCUSDT'])
+        expect(volumes(matrix, 1)).toEqual([9500000000n, 10000000000n])
+        expect(volumes(matrix, 0)).toEqual([1900000000000n, 1000000000000n])
+    })
+
+    test('steps 0 reads USDT as dollars and asks for no rate', async () => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance'], conversionSteps: 0})
+        expect(volumes(matrix)).toEqual([2000000000000n, 1000000000000n])
+        expect(requested).toEqual(['BTCUSDT'])
+    })
+
+    test('an unknown steps value is rejected', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT']) //so that no request reaches the network if the value were let through
+        await expect(getPriceData(['BTC'], {sources: ['binance'], conversionSteps: 3})).rejects.toThrow('Unknown conversion steps: 3')
+        //the number only: a string is not read as one
+        await expect(getPriceData(['BTC'], {sources: ['binance'], conversionSteps: '2'})).rejects.toThrow('Unknown conversion steps: 2')
+    })
+
+    test('a market priced in dollars is not converted and needs no rate', async () => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSD'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(requested).toEqual(['BTCUSD'])
+        expect(volumes(matrix)).toEqual([250000000n, 0n])
+    })
+
+    test('no rate market: counted as dollars', async () => {
+        stubBinance(['BTCUSDT'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([2000000000000n, 1000000000000n])
+    })
+
+    test('no trade on the rate market: that minute is counted as dollars', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'], {...binance, USDTUSD: [binanceKline(start, '0', '0'), binanceKline(start + 60, '1000', '950')]})
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([2000000000000n, 950000000000n])
+    })
+
+    test('a failed rate request blanks the markets it converts, and they are not requested', async () => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], {...binance, USDTUSD: new RequestError('api.binance.com', {status: 400})})
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 50})
+        expect(requested).toEqual(['USDTUSD', 'ETHUSD'])
+        expect(volumes(matrix, 0)).toEqual([0n, 0n])
+        expect(coins(matrix, 0)).toEqual([0n, 0n])
+        expect(volumes(matrix, 1)).toEqual([30000000000n, 30000000000n])
+    })
+
+    test('two steps go through the other coin', async () => {
+        const {requested} = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
+        const matrix = await getPriceData(['EURC'], {sources: ['okx']})
+        expect(volumes(matrix)).toEqual([1140000000n, 1140000000n])
+        expect(coins(matrix)).toEqual([1000000000n, 1000000000n])
+        expect(requested).toEqual(['USDC-USDT', 'USDT-USD', 'EURC-USDC'])
+    })
+
+    test('one step allowed: a coin without a direct market is counted as dollars', async () => {
+        const {requested} = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
+        const matrix = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 1})
+        expect(volumes(matrix)).toEqual([1200000000n, 1200000000n])
+        expect(requested).toEqual(['EURC-USDC'])
+    })
+
+    test('an unconfirmed rate candle blanks its own minute', async () => {
+        stubOkx(['BTC-USDT', 'USDT-USD'], {...okx, 'USDT-USD': [okxKline(start, '1000', '950', true), okxKline(start + 60, '1000', '950', false)]})
+        const matrix = await getPriceData(['BTC'], {sources: ['okx']})
+        expect(volumes(matrix)).toEqual([1900000000000n, 0n])
+    })
+
+    test('combine converts each market by its own coin before the sum', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT', 'BTCUSD'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance'], marketMode: 'combine'})
+        expect(volumes(matrix)).toEqual([1900250000000n, 1000000000000n])
+        expect(coins(matrix)).toEqual([22500000n, 10000000n])
+    })
+
+    test('a rate request still running at the limit leaves its pairs blank and delivers the rest', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], binance, {USDTUSD: 400})
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 150})
+        await settled(exchange)
+        expect(volumes(matrix, 0)).toEqual([0n, 0n])
+        expect(volumes(matrix, 1)).toEqual([30000000000n, 30000000000n])
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
+    })
+
+    test('a slow rate request does not hold back the next batch', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], binance, {USDTUSD: 300})
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 0})
+        await settled(exchange)
+        expect(exchange.startedAt[2] - exchange.startedAt[0]).toBeLessThan(150)
+        expect(volumes(matrix, 0)[0]).toBe(1900000000000n)
+    })
+
+    test('an exchange whose market list cannot be loaded asks for nothing', async () => {
+        const exchange = stubBinance([])
+        exchange.provider.__loadMarkets.mockRejectedValue(new RequestError('api.binance.com', {status: 400}))
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([0n, 0n])
+        expect(exchange.requested).toEqual([])
+    })
+
+    test('a base asset other than USD is not converted', async () => {
+        const {requested} = stubBinance(['BTCEURC', 'USDTUSD'])
+        const matrix = await new ExchangesPriceProvider().getPriceData({assets: ['BTC'], baseAsset: 'EURC', from: start, period: 60, count: 2, options: {batchSize: 0, batchDelay: 0, timeout: 100, sources: ['binance']}})
+        expect(requested).toEqual(['BTCEURC'])
+        expect(volumes(matrix)).toEqual([900000000000n, 900000000000n])
+    })
+
+    test('a cross market or a rate market listed the other way round gives the same figure', async () => {
+        //120 USDC, at 0.95 USDT, at 0.95 dollars
+        stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'], {...okx, 'USDT-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]})
+        const listed = await getPriceData(['EURC'], {sources: ['okx']})
+        expect(volumes(listed)).toEqual([1083000000n, 1083000000n])
+        stubOkx(['EURC-USDC', 'USDT-USDC', 'USD-USDT'], {
+            ...okx,
+            'USDT-USDC': [okxKline(start, '950', '1000', true), okxKline(start + 60, '950', '1000', true)],
+            'USD-USDT': [okxKline(start, '475', '500', true), okxKline(start + 60, '475', '500', true)]
+        })
+        const reversed = await getPriceData(['EURC'], {sources: ['okx']})
+        expect(volumes(reversed)).toEqual([1083000000n, 1083000000n])
+    })
+
+    test('the same answers give the same figures whichever request answers first', async () => {
+        //the rate, the USDT-priced market and the USD-priced markets; in combine mode BTC is read from BTCUSDT and BTCUSD
+        const markets = ['USDTUSD', 'BTCUSDT', 'BTCUSD', 'ETHUSD']
+        const groups = {USDTUSD: 'rate', BTCUSDT: 'usdt', BTCUSD: 'usd', ETHUSD: 'usd'}
+        const orders = [
+            ['rate', 'usdt', 'usd'], //the rate first
+            ['usdt', 'usd', 'rate'], //the rate last
+            ['usdt', 'rate', 'usd'], //the rate between the two asset answers
+            ['usd', 'rate', 'usdt'] //the same, the other way round
+        ]
+        const expected = {
+            first: [
+                [[[1900000000000n, 20000000n]], [[30000000000n, 10000000n]]],
+                [[[1000000000000n, 10000000n]], [[30000000000n, 10000000n]]]
+            ],
+            combine: [
+                [[[1900250000000n, 22500000n]], [[30000000000n, 10000000n]]],
+                [[[1000000000000n, 10000000n]], [[30000000000n, 10000000n]]]
+            ]
+        }
+        //one batch: first mode sends USDTUSD, BTCUSDT and ETHUSD, combine mode BTCUSD too
+        const requestCount = {first: 3, combine: 4}
+        for (const marketMode of ['first', 'combine']) {
+            const runs = []
+            for (const order of orders) {
+                //every answer is held until all requests are in, then let through one group at a time, in this order,
+                //each handled to the end before the next: no timer decides the order
+                const gates = {rate: deferred(), usdt: deferred(), usd: deferred()}
+                const allIn = deferred()
+                let waiting = 0
+                const answered = []
+                const exchange = stubExchange('binance', markets, async symbol => {
+                    waiting++
+                    if (waiting === requestCount[marketMode])
+                        allIn.resolve()
+                    await gates[groups[symbol]].promise
+                    answered.push(groups[symbol])
+                    return binance[symbol]
+                })
+                const fetching = getPriceData(['BTC', 'ETH'], {sources: ['binance'], marketMode})
+                await allIn.promise
+                for (const group of order) {
+                    gates[group].resolve()
+                    await new Promise(resolve => setImmediate(resolve))
+                }
+                const matrix = await fetching
+                await settled(exchange)
+                //the order really happened
+                expect(answered.filter((group, i) => group !== answered[i - 1])).toEqual(order)
+                runs.push(figures(matrix))
+            }
+            for (const run of runs)
+                expect(run).toEqual(runs[0])
+            expect(runs[0]).toEqual(expected[marketMode])
+        }
+    })
+
+    test('a rate request that fails in the same batch as the markets it converts gives the same figures as when they are not requested', async () => {
+        const markets = ['USDTUSD', 'BTCUSDT', 'ETHUSD']
+        const failing = {...binance, USDTUSD: new RequestError('api.binance.com', {status: 400})}
+        //one batch: BTCUSDT is sent before the rate has failed, and comes out blank when it is converted
+        const together = stubBinance(markets, failing)
+        const sent = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 0})
+        await settled(together)
+        expect(together.requested).toEqual(['USDTUSD', 'BTCUSDT', 'ETHUSD'])
+        expect(volumes(sent, 0)).toEqual([0n, 0n])
+        expect(coins(sent, 0)).toEqual([0n, 0n])
+        expect(volumes(sent, 1)).toEqual([30000000000n, 30000000000n])
+        //the other path, as in the test of a failed rate request: the rate has failed before the next batch starts, so
+        //BTCUSDT is not sent
+        const apart = stubBinance(markets, failing)
+        const skipped = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 50})
+        await settled(apart)
+        expect(apart.requested).toEqual(['USDTUSD', 'ETHUSD'])
+        expect(figures(sent)).toEqual(figures(skipped))
+        expect(figures(sent)).toEqual([
+            [[[0n, 0n]], [[30000000000n, 10000000n]]],
+            [[[0n, 0n]], [[30000000000n, 10000000n]]]
+        ])
+    })
+
+    test('a request whose failure escapes the retry loop counts as a failed market', async () => {
+        //a rejection without an error object: the retry loop reads its message, which throws out of fetchMarketTradesData
+        const exchange = stubExchange('binance', ['USDTUSD', 'BTCUSDT', 'ETHUSD'], symbol => (symbol === 'USDTUSD' ? Promise.reject(null) : binance[symbol]))
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 1000})
+        await settled(exchange)
+        expect(exchange.requested).toEqual(['USDTUSD', 'BTCUSDT', 'ETHUSD'])
+        //the failed rate blanks BTC, which is delivered blank rather than left out
+        expect(volumes(matrix, 0)).toEqual([0n, 0n])
+        expect(coins(matrix, 0)).toEqual([0n, 0n])
+        expect(volumes(matrix, 1)).toEqual([30000000000n, 30000000000n])
+        expect(console.warn).not.toHaveBeenCalledWith(expect.stringContaining('did not answer'))
+        //the failure is not silent: one warning names the market and the provider, with the reason's message
+        const failures = () => console.warn.mock.calls.map(([line]) => line).filter(line => String(line).startsWith('Failed to get data for'))
+        expect(failures()).toHaveLength(1)
+        expect(failures()[0]).toMatch(/^Failed to get data for USD\/USDT \(USDTUSD\) from binance: \S/)
+        expect(failures()[0]).not.toContain('unknown error')
+        //a reason without a message is written as a fixed text, never as the value itself
+        console.warn.mockClear()
+        const unreadable = {
+            get message() {
+                throw Object.create(null)
+            }
+        }
+        const again = stubExchange('binance', ['USDTUSD', 'BTCUSDT', 'ETHUSD'], symbol => (symbol === 'USDTUSD' ? Promise.reject(unreadable) : binance[symbol]))
+        await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 1000})
+        await settled(again)
+        expect(failures()).toEqual(['Failed to get data for USD/USDT (USDTUSD) from binance: unknown error'])
+    })
+})

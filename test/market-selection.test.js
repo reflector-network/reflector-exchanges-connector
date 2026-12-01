@@ -16,7 +16,7 @@ const KucoinPriceProvider = require('../src/providers/kucoin-price-provider')
 const BitgetPriceProvider = require('../src/providers/bitget-price-provider')
 const WhitebitPriceProvider = require('../src/providers/whitebit-price-provider')
 const ExchangesPriceProvider = require('../src')
-const {start, stubExchange, getPriceData} = require('./stub-exchange')
+const {start, stubExchange, getPriceData, binanceKline, okxKline} = require('./stub-exchange')
 
 /**
  * @param {string} name - asset name
@@ -196,29 +196,6 @@ describe('TradeData', () => {
         expect(trade.quoteVolume).toBe(5n)
     })
 })
-
-/**
- * Binance kline: open time in ms, volume at 5, quote volume at 7.
- * @param {number} ts - candle timestamp in seconds
- * @param {string} volume - asset volume
- * @param {string} quoteVolume - quote currency volume
- * @returns {any[]}
- */
-function binanceKline(ts, volume, quoteVolume) {
-    return [ts * 1000, '1', '1', '1', '1', volume, 0, quoteVolume]
-}
-
-/**
- * OKX kline: open time in ms, volume at 5, quote volume at 7, confirmation flag at 8.
- * @param {number} ts - candle timestamp in seconds
- * @param {string} volume - asset volume
- * @param {string} quoteVolume - quote currency volume
- * @param {boolean} confirmed - whether the candle is closed
- * @returns {any[]}
- */
-function okxKline(ts, volume, quoteVolume, confirmed) {
-    return [String(ts * 1000), '1', '1', '1', '1', volume, volume, quoteVolume, confirmed ? '1' : '0']
-}
 
 const binanceKlines = {
     BTCUSDT: [binanceKline(start, '1', '100'), binanceKline(start + 60, '2', '200')],
