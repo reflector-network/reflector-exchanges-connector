@@ -75,7 +75,7 @@ describe('each source tries its quote currencies in its own order', () => {
 
     test('the first market is the one getSymbolInfo returns', () => {
         const provider = withMarkets(new BinancePriceProvider(), ['BTCUSD', 'BTCUSDT'])
-        expect(provider.getSymbolInfo(btc)).toEqual({symbol: 'BTCUSDT', inversed: true})
+        expect(provider.getSymbolInfo(btc)).toEqual({symbol: 'BTCUSDT', inversed: true, quote: 'USDT'})
     })
 
     test('a quote currency without a market is skipped', () => {
@@ -86,7 +86,7 @@ describe('each source tries its quote currencies in its own order', () => {
 describe('one market per quote currency', () => {
     test('a direct market wins over an inverted one for the same quote currency', () => {
         const provider = withMarkets(new BinancePriceProvider(), ['BTCUSDT', 'USDTBTC'])
-        expect(provider.getMarkets(new Pair(usd, asset('BTC')))).toEqual([{symbol: 'USDTBTC', inversed: false}])
+        expect(provider.getMarkets(new Pair(usd, asset('BTC')))).toEqual([{symbol: 'USDTBTC', inversed: false, quote: 'USDT'}])
     })
 
     test('a base other than USD is matched under its own name', () => {
@@ -127,8 +127,8 @@ describe('an asset is read under its own name', () => {
     test('EURC is read from EURC markets only', () => {
         const kraken = withMarkets(new KrakenPriceProvider(), ['EURCUSD', 'EURUSD', 'USDTEUR', 'EURCUSDC'])
         expect(kraken.getMarkets(new Pair(usd, asset('EURC')))).toEqual([
-            {symbol: 'EURCUSD', inversed: true},
-            {symbol: 'EURCUSDC', inversed: true}
+            {symbol: 'EURCUSD', inversed: true, quote: 'USD'},
+            {symbol: 'EURCUSDC', inversed: true, quote: 'USDC'}
         ])
     })
 
@@ -142,8 +142,8 @@ describe('an asset is read under its own name', () => {
         ['kraken', KrakenPriceProvider]
     ])('%s prices USDT and USDC against USD only', (name, Provider) => {
         const provider = withMarkets(new Provider(), ['USDCUSDT', 'USDTUSD', 'USDCUSD'])
-        expect(provider.getMarkets(new Pair(usd, asset('USDT')))).toEqual([{symbol: 'USDTUSD', inversed: true}])
-        expect(provider.getMarkets(new Pair(usd, asset('USDC')))).toEqual([{symbol: 'USDCUSD', inversed: true}])
+        expect(provider.getMarkets(new Pair(usd, asset('USDT')))).toEqual([{symbol: 'USDTUSD', inversed: true, quote: 'USD'}])
+        expect(provider.getMarkets(new Pair(usd, asset('USDC')))).toEqual([{symbol: 'USDCUSD', inversed: true, quote: 'USD'}])
     })
 
     test.each([
@@ -453,5 +453,19 @@ describe('providers build the request from the market they are given', () => {
         expect(trades).toHaveLength(1)
         expect(urls).toHaveLength(1)
         expect(urls[0]).toContain('XYZQUOTE')
+    })
+})
+
+describe('a market says what it is priced in', () => {
+    test('one of the dollar names when the pair is priced in USD', () => {
+        const provider = withMarkets(new BinancePriceProvider(), ['BTCUSD', 'BTCUSDC', 'BTCUSDT', 'USDTUSD'])
+        expect(provider.getMarkets(new Pair(usd, asset('BTC'))).map(market => market.quote)).toEqual(['USDT', 'USDC', 'USD'])
+        expect(provider.getMarkets(new Pair(usd, asset('USDT')))).toEqual([{symbol: 'USDTUSD', inversed: true, quote: 'USD'}])
+    })
+    test('nothing for any other base asset', () => {
+        const provider = withMarkets(new BinancePriceProvider(), ['BTCEURC', 'BTCUSDT', 'USDCUSDT'])
+        expect(provider.getMarkets(new Pair(asset('EURC'), asset('BTC')))[0]).not.toHaveProperty('quote')
+        expect(provider.getMarkets(new Pair(asset('BTC'), usd))[0]).not.toHaveProperty('quote')
+        expect(provider.getMarkets(new Pair(asset('USDT'), asset('USDC')))[0]).not.toHaveProperty('quote')
     })
 })

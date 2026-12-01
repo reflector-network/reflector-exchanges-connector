@@ -83,6 +83,8 @@ function isUsableGateway(gatewayUrl) {
  * @typedef {Object} Market
  * @property {string} symbol - exchange symbol
  * @property {boolean} inversed - true when the symbol lists the pair's assets in reverse order
+ * @property {string} [quote] - the dollar currency the market is priced in (USDT, USDC or USD); set only when the
+ * pair's base asset is USD
  */
 
 class PriceProviderBase {
@@ -441,15 +443,22 @@ class PriceProviderBase {
         const base = pair.base.name
         const asset = pair.quote.name
         const markets = []
+        const priced = base === dollar
         if (base !== asset) {
             for (const baseName of this.__marketNames(base, asset)) {
                 for (const assetName of this.__marketNames(asset, base)) {
                     const direct = this.__formatSymbol(baseName, assetName)
                     const inverted = this.__formatSymbol(assetName, baseName)
+                    let market = null
                     if (this.markets.includes(direct))
-                        markets.push({symbol: direct, inversed: false})
+                        market = {symbol: direct, inversed: false}
                     else if (this.markets.includes(inverted))
-                        markets.push({symbol: inverted, inversed: true})
+                        market = {symbol: inverted, inversed: true}
+                    if (!market)
+                        continue
+                    if (priced)
+                        market.quote = baseName
+                    markets.push(market)
                 }
             }
         }
