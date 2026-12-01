@@ -316,6 +316,93 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
     })
 })
 
+describe('two exchanges in one fetch', () => {
+    //OKX's USDT is worth 0.90 dollars in both minutes; Binance's is 0.95, then 1
+    const okxRate = {...okx, 'USDT-USD': [okxKline(start, '500', '450', true), okxKline(start + 60, '500', '450', true)]}
+    //the trades of the matrix's first asset, by the exchange they came from: [volume, quoteVolume] per minute
+    const bySource = (matrix, source) => matrix.map(slot => slot[0]
+        .filter(trade => trade.source === source)
+        .map(trade => [trade.volume, trade.quoteVolume]))
+    //Binance: 2 BTC for 200,000 USDT at 0.95 is 190,000 dollars; 1 BTC for 100,000 USDT at 1 is 100,000 dollars
+    const binanceFigures = [[[1900000000000n, 20000000n]], [[1000000000000n, 10000000n]]]
+    //OKX: 2 BTC for 200,000 USDT at 0.90 is 180,000 dollars; 1 BTC for 100,000 USDT at 0.90 is 90,000 dollars
+    const okxFigures = [[[1800000000000n, 20000000n]], [[900000000000n, 10000000n]]]
+    const line = ts => console.info.mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
+
+    test('each exchange is converted with its own rate', async () => {
+        const first = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const second = stubOkx(['BTC-USDT', 'USDT-USD'], okxRate)
+        const matrix = await getPriceData(['BTC'], {sources: ['binance', 'okx']})
+        await settled(first)
+        await settled(second)
+        expect(bySource(matrix, 'binance')).toEqual(binanceFigures)
+        expect(bySource(matrix, 'okx')).toEqual(okxFigures)
+        expect(first.requested).toEqual(['USDTUSD', 'BTCUSDT'])
+        expect(second.requested).toEqual(['USDT-USD', 'BTC-USDT'])
+        expect(line(start).rates).toEqual({binance: {USDT: '0.9500000 (USDTUSD)'}, okx: {USDT: '0.9000000 (USDT-USD)'}})
+        expect(line(start + 60).rates).toEqual({binance: {USDT: '1.0000000 (USDTUSD)'}, okx: {USDT: '0.9000000 (USDT-USD)'}})
+    })
+
+    test('an exchange whose market list cannot be loaded does not affect the other', async () => {
+        const first = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const second = stubOkx([], okxRate)
+        second.provider.__loadMarkets.mockRejectedValue(new RequestError('www.okx.com', {status: 400}))
+        const matrix = await getPriceData(['BTC'], {sources: ['binance', 'okx']})
+        await settled(first)
+        await settled(second)
+        expect(bySource(matrix, 'binance')).toEqual(binanceFigures)
+        //no candle of the failed exchange has any amount
+        expect(bySource(matrix, 'okx')).toEqual([[[0n, 0n]], [[0n, 0n]]])
+        expect(second.requested).toEqual([])
+        expect(line(start).rates).toEqual({binance: {USDT: '0.9500000 (USDTUSD)'}})
+    })
+})
+
+describe('the market shapes of the exchanges', () => {
+    test('one rate market is a leg of two routes and an asset\'s own market, and is requested once', async () => {
+        const klines = {...okx, 'USDT-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]}
+        const {requested} = stubOkx(['BTC-USDT', 'EURC-USDC', 'USDC-USDT', 'USDT-USD'], klines)
+        const matrix = await getPriceData(['BTC', 'EURC', 'USDT'], {sources: ['okx']})
+        expect(requested).toEqual(['USDT-USD', 'USDC-USDT', 'BTC-USDT', 'EURC-USDC'])
+        //BTC: 2 BTC for 200,000 USDT at 0.95 is 190,000 dollars; then 1 BTC for 100,000 USDT is 95,000 dollars.
+        //EURC: 120 USDC at 0.95 USDT at 0.95 dollars is 108.3 dollars for 100 EURC, in both minutes.
+        //USDT: its own market is priced in dollars, so it is reported as it is: 475 dollars for 500 USDT
+        expect(figures(matrix)).toEqual([
+            [[[1900000000000n, 20000000n]], [[1083000000n, 1000000000n]], [[4750000000n, 5000000000n]]],
+            [[[950000000000n, 10000000n]], [[1083000000n, 1000000000n]], [[4750000000n, 5000000000n]]]
+        ])
+    })
+
+    test('USDT in two steps goes through USDC, cross market first', async () => {
+        //1,000 USDT for 1,200 USDC; 500 USDC for 475 dollars: a USDT is worth 1.2 * 0.95 = 1.14 dollars
+        const klines = {
+            'BTC-USDT': okx['BTC-USDT'],
+            'USDT-USDC': [okxKline(start, '1000', '1200', true), okxKline(start + 60, '1000', '1200', true)],
+            'USDC-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]
+        }
+        const {requested} = stubOkx(['BTC-USDT', 'USDT-USDC', 'USDC-USD'], klines)
+        const matrix = await getPriceData(['BTC'], {sources: ['okx']})
+        expect(requested).toEqual(['USDT-USDC', 'USDC-USD', 'BTC-USDT'])
+        //2 BTC for 200,000 USDT is 228,000 dollars; 1 BTC for 100,000 USDT is 114,000 dollars
+        expect(figures(matrix)).toEqual([[[[2280000000000n, 20000000n]]], [[[1140000000000n, 10000000n]]]])
+    })
+
+    test('combine converts a USDT market and a USDC market, each with its own coin\'s rate, before the sum', async () => {
+        const klines = {
+            ...binance,
+            USDCUSD: [binanceKline(start, '1000', '900'), binanceKline(start + 60, '1000', '900')],
+            BTCUSDC: [binanceKline(start, '1', '100000'), binanceKline(start + 60, '1', '100000')]
+        }
+        stubBinance(['USDTUSD', 'USDCUSD', 'BTCUSDT', 'BTCUSDC', 'BTCUSD'], klines)
+        const matrix = await getPriceData(['BTC'], {sources: ['binance'], marketMode: 'combine'})
+        //minute 1: 2 BTC for 200,000 USDT at 0.95 is 190,000 dollars; 1 BTC for 100,000 USDC at 0.90 is 90,000 dollars;
+        //0.25 BTC for 25 dollars: 280,025 dollars for 3.25 BTC
+        //minute 2: 1 BTC for 100,000 USDT at 1 is 100,000 dollars; 1 BTC for 100,000 USDC at 0.90 is 90,000 dollars;
+        //no trade in dollars: 190,000 dollars for 2 BTC
+        expect(figures(matrix)).toEqual([[[[2800250000000n, 32500000n]]], [[[1900000000000n, 20000000n]]]])
+    })
+})
+
 describe('the log line of the dollar conversion', () => {
     const line = (level, ts) => console[level].mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
     test('one line per minute with each exchange\'s rate', async () => {

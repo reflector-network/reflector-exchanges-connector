@@ -87,10 +87,12 @@ function formatRate(numerator, denominator) {
  * Find the markets that give a coin's rate on one exchange; depends on the exchange's market list only
  * @param {PriceProviderBase} provider - provider with a loaded market list
  * @param {string} coin - 'USDT' or 'USDC'
- * @param {number} steps - 1 or 2
- * @return {Route|null} null when the exchange has no route
+ * @param {number} steps - exactly 1 or 2; any other value gives no route
+ * @return {Route|null} null when the exchange has no route, or when `steps` is not 1 or 2
  */
 function getRoute(provider, coin, steps) {
+    if (steps !== 1 && steps !== 2)
+        return null
     const usd = new Asset('USD')
     const own = new Pair(usd, new Asset(coin))
     const direct = provider.getSymbolInfo(own)

@@ -1,4 +1,5 @@
 /*eslint-disable no-undef */
+const ExchangesPriceProvider = require('../src')
 const BinancePriceProvider = require('../src/providers/binance-price-provider')
 const BybitPriceProvider = require('../src/providers/bybit-price-provider')
 const OkxPriceProvider = require('../src/providers/okx-price-provider')
@@ -488,5 +489,14 @@ describe('kline fields are validated, not concatenated', () => {
         const gate = answering(new GatePriceProvider(), [[String(start), '7', '1', '1', '1', '1', '5', 'true']])
         const [gateTrade] = await gate.__getTradeData(market, start, 1, 1, 100)
         expect(gateTrade.completed).toBe(true)
+    })
+})
+
+describe('the providers share the stablecoin quote currencies', () => {
+    test('every provider lists both USDT and USDC', () => {
+        //the fetch loop keys one request per market symbol, which is safe only while every provider has both coins as quote currencies
+        expect(ExchangesPriceProvider.providers).toHaveLength(11)
+        for (const provider of ExchangesPriceProvider.providers)
+            expect([provider.name, provider.quoteCurrencies]).toEqual([provider.name, expect.arrayContaining(['USDT', 'USDC'])])
     })
 })

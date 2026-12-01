@@ -30,4 +30,10 @@ describe('the rate route of a coin', () => {
         expect(getRoute(withMarkets(new KucoinPriceProvider(), ['BTC-USDT', 'USDC-USDT']), 'USDT', 2)).toBeNull()
         expect(getRoute(withMarkets(new OkxPriceProvider(), ['USDT-USD', 'BTC-USDT']), 'USDC', 2)).toBeNull()
     })
+    test('only 1 or 2 steps give a route, also when a direct market exists', () => {
+        const binance = withMarkets(new BinancePriceProvider(), ['USDTUSD'])
+        expect(getRoute(binance, 'USDT', 1)).not.toBeNull()
+        for (const steps of [0, 3, undefined, '2', null])
+            expect(getRoute(binance, 'USDT', steps)).toBeNull()
+    })
 })
