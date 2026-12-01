@@ -73,10 +73,115 @@ describe('when there is no rate', () => {
     })
 })
 
+describe('the most recent rate', () => {
+    const min = n => start + n * 60
+    //10,000 units of the coin in the minute being converted
+    const asset = [candle(10000n, 7n, min(0))]
+    const rate = (numerator, denominator, age) => ({outcome: 'rate', numerator, denominator, age})
+    //what a candle holds, to check that nothing given to the conversion is changed
+    const contents = candles => candles.map(c => [c.ts, c.volume, c.quoteVolume, c.completed])
+
+    test('a silent minute uses the latest earlier rate', () => {
+        const rates = [candle(9990n, 10000n, min(-12)), candle(9980n, 10000n, min(-5)), candle(0n, 0n, min(0))]
+        expect(getRate([rates], min(0))).toEqual(rate(9980n, 10000n, 5))
+        expect(convertCandles(asset, [rates])[0].volume).toBe(9980n)
+    })
+    test('the latest earlier rate wins whatever the order of the candles', () => {
+        const older = candle(9990n, 10000n, min(-12))
+        const latest = candle(9980n, 10000n, min(-5))
+        const silent = candle(0n, 0n, min(0))
+        //the older one last, then the older one first: minute -5 either way
+        for (const rates of [[silent, latest, older], [older, latest, silent]]) {
+            expect(getRate([rates], min(0))).toEqual(rate(9980n, 10000n, 5))
+            expect(convertCandles(asset, [rates])[0].volume).toBe(9980n)
+        }
+    })
+    test('the minute\'s own rate wins', () => {
+        const rates = [candle(9990n, 10000n, min(-12)), candle(9980n, 10000n, min(-5)), candle(9970n, 10000n, min(0))]
+        expect(getRate([rates], min(0))).toEqual(rate(9970n, 10000n, 0))
+        expect(convertCandles(asset, [rates])[0].volume).toBe(9970n)
+    })
+    test('a rate exactly 15 minutes old is used, 16 is not', () => {
+        const fifteen = [candle(9990n, 10000n, min(-15)), candle(0n, 0n, min(0))]
+        expect(getRate([fifteen], min(0))).toEqual(rate(9990n, 10000n, 15))
+        expect(convertCandles(asset, [fifteen])[0].volume).toBe(9990n)
+        const sixteen = [candle(9990n, 10000n, min(-16)), candle(0n, 0n, min(0))]
+        expect(getRate([sixteen], min(0))).toEqual({outcome: 'no trade'})
+        expect(convertCandles(asset, [sixteen])[0]).toBe(asset[0])
+    })
+    test('the limit is a parameter', () => {
+        const rates = [candle(9990n, 10000n, min(-12)), candle(0n, 0n, min(0))]
+        expect(getRate([rates], min(0), 5)).toEqual({outcome: 'no trade'})
+        expect(getRate([rates], min(0), 15)).toEqual(rate(9990n, 10000n, 12))
+        expect(getRate([rates], min(0), 0)).toEqual({outcome: 'no trade'})
+        //the conversion and the log line pass it on
+        expect(convertCandles(asset, [rates], 5)[0]).toBe(asset[0])
+        expect(convertCandles(asset, [rates], 15)[0].volume).toBe(9990n)
+        const route = [{market: {symbol: 'USDTUSD'}}]
+        expect(describeRate(route, new Map([['USDTUSD', rates]]), min(0), 5)).toEqual({outcome: 'no trade', text: 'no trade (USDTUSD)'})
+    })
+    test('an earlier candle that is unconfirmed or without a trade is passed over', () => {
+        //listed out of order: the candles are matched by timestamp
+        const rates = [
+            candle(0n, 0n, min(0)),
+            candle(9980n, 10000n, min(-3), false),
+            candle(0n, 0n, min(-4)),
+            candle(9985n, 0n, min(-6)),
+            candle(0n, 10000n, min(-7)),
+            candle(9990n, 10000n, min(-9))
+        ]
+        const before = contents(rates)
+        expect(getRate([rates], min(0))).toEqual(rate(9990n, 10000n, 9))
+        expect(convertCandles(asset, [rates])[0].volume).toBe(9990n)
+        //the candles given are neither changed nor reordered
+        expect(contents(rates)).toEqual(before)
+        expect(contents(asset)).toEqual([[min(0), 10000n, 7n, true]])
+    })
+    test('a later minute is never used', () => {
+        expect(getRate([[candle(0n, 0n, min(0)), candle(9990n, 10000n, min(1))]], min(0))).toEqual({outcome: 'no trade'})
+    })
+    test('blank stays blank', () => {
+        const earlier = candle(9990n, 10000n, min(-5))
+        for (const entry of [null, [earlier], [earlier, candle(0n, 0n, min(0), false)]]) {
+            expect(getRate([entry], min(0))).toEqual({outcome: 'blank'})
+            expect(convertCandles(asset, [entry])[0].volume).toBe(0n)
+        }
+    })
+    test('two steps look back to one minute in which both markets traded', () => {
+        const cross = [candle(2n, 3n, min(-2)), candle(4n, 5n, min(-7)), candle(0n, 0n, min(0))]
+        const own = [candle(0n, 0n, min(-2)), candle(3n, 2n, min(-7)), candle(5n, 5n, min(0))]
+        //minute -7: 4 x 3 dollars for 5 x 2 coins; minute -2 is passed over, the own market had no trade then
+        expect(getRate([cross, own], min(0))).toEqual(rate(12n, 10n, 7))
+        expect(convertCandles(asset, [cross, own])[0].volume).toBe(12000n)
+    })
+    test('each minute looks back from itself', () => {
+        const rates = [candle(9990n, 10000n, min(-70)), candle(0n, 0n, min(0)), candle(0n, 0n, min(15))]
+        expect(getRate([rates], min(0))).toEqual({outcome: 'no trade'})
+        expect(getRate([rates], min(15))).toEqual({outcome: 'no trade'})
+        const later = [...rates, candle(9980n, 10000n, min(10))]
+        expect(getRate([later], min(0))).toEqual({outcome: 'no trade'})
+        expect(getRate([later], min(15))).toEqual(rate(9980n, 10000n, 5))
+    })
+    test.each([[-1], [1.5], ['60']])('a bad limit is refused: %p', lookback => {
+        const rates = [candle(9990n, 10000n, min(-12)), candle(0n, 0n, min(0))]
+        const message = 'lookback should be a whole number of minutes'
+        expect(() => getRate([rates], min(0), lookback)).toThrow(message)
+        expect(() => convertCandles(asset, [rates], lookback)).toThrow(message)
+        expect(() => describeRate([{market: {symbol: 'USDTUSD'}}], new Map([['USDTUSD', rates]]), min(0), lookback)).toThrow(message)
+    })
+    test('the text of the log line says how old the rate is', () => {
+        const route = [{market: {symbol: 'USDTUSD'}}]
+        const old = new Map([['USDTUSD', [candle(9990n, 10000n, min(-12)), candle(0n, 0n, min(0))]]])
+        expect(describeRate(route, old, min(0))).toEqual({outcome: 'rate', text: '0.9990000 (USDTUSD, 12 min old)'})
+        const own = new Map([['USDTUSD', [candle(9990n, 10000n, min(-12)), candle(9970n, 10000n, min(0))]]])
+        expect(describeRate(route, own, min(0))).toEqual({outcome: 'rate', text: '0.9970000 (USDTUSD)'})
+    })
+})
+
 describe('the rate for the log', () => {
     test('getRate returns the two amounts, never a number', () => {
-        expect(getRate([[candle(28600000n, 30000000n)]], start)).toEqual({outcome: 'rate', numerator: 28600000n, denominator: 30000000n})
-        expect(getRate([[candle(2n, 3n)], [candle(3n, 2n)]], start)).toEqual({outcome: 'rate', numerator: 6n, denominator: 6n})
+        expect(getRate([[candle(28600000n, 30000000n)]], start)).toEqual({outcome: 'rate', numerator: 28600000n, denominator: 30000000n, age: 0})
+        expect(getRate([[candle(2n, 3n)], [candle(3n, 2n)]], start)).toEqual({outcome: 'rate', numerator: 6n, denominator: 6n, age: 0})
     })
     test('formatRate writes 7 decimals, rounded down', () => {
         expect(formatRate(28600000n, 30000000n)).toBe('0.9533333')

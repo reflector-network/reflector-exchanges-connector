@@ -403,6 +403,131 @@ describe('the market shapes of the exchanges', () => {
     })
 })
 
+describe('the most recent rate', () => {
+    //USDT has no trade at start; its last trade before that, 12 minutes earlier, is 1,000 USDT for 950 dollars. BTC is as
+    //in the other tests: 2 BTC for 200,000 USDT, then 1 BTC for 100,000 USDT
+    const silent = {...binance, USDTUSD: [binanceKline(start - 720, '1000', '950'), binanceKline(start + 60, '1000', '1000')]}
+    const line = (level, ts) => console[level].mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
+
+    test('a minute without a trade on the rate market uses the most recent rate', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        //200,000 USDT at 0.95 from 12 minutes before is 190,000 dollars; then 100,000 USDT at the minute's own 1
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(coins(matrix)).toEqual([20000000n, 10000000n])
+        expect(line('info', start)).toEqual({msg: 'Dollar conversion', ts: start, rates: {binance: {USDT: '0.9500000 (USDTUSD, 12 min old)'}}})
+        expect(line('info', start + 60).rates).toEqual({binance: {USDT: '1.0000000 (USDTUSD)'}})
+        expect(line('warn', start)).toBeUndefined()
+    })
+
+    test('a rate market is asked for the 15 minutes before as well, an asset market is not', async () => {
+        const {windows} = stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(windows).toEqual([{symbol: 'USDTUSD', from: start - 900, count: 17}, {symbol: 'BTCUSDT', from: start, count: 2}])
+        //both markets of a rate in two steps
+        const okxRequests = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
+        const matrix = await getPriceData(['EURC'], {sources: ['okx']})
+        expect(okxRequests.windows).toEqual([
+            {symbol: 'USDC-USDT', from: start - 900, count: 17},
+            {symbol: 'USDT-USD', from: start - 900, count: 17},
+            {symbol: 'EURC-USDC', from: start, count: 2}
+        ])
+        expect(volumes(matrix)).toEqual([1140000000n, 1140000000n])
+    })
+
+    test('with longer candles the look-back is the candles that fit into 15 minutes', async () => {
+        for (const [period, lookbackCandles] of [[300, 3], [420, 2], [3600, 0]]) {
+            const {windows} = stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+            await new ExchangesPriceProvider().getPriceData({assets: ['BTC'], baseAsset: 'USD', from: start, period, count: 2, options: {batchSize: 0, batchDelay: 0, timeout: 100, sources: ['binance']}})
+            expect(windows).toEqual([
+                {symbol: 'USDTUSD', from: start - lookbackCandles * period, count: 2 + lookbackCandles},
+                {symbol: 'BTCUSDT', from: start, count: 2}
+            ])
+        }
+    })
+
+    //BTC from Binance, two candles of `period` seconds from start
+    const fetchPeriod = period => new ExchangesPriceProvider().getPriceData({assets: ['BTC'], baseAsset: 'USD', from: start, period, count: 2, options: {batchSize: 0, batchDelay: 0, timeout: 100, sources: ['binance']}})
+
+    test.each([[0], [-60], [-300], [90], [NaN], ['300']])('a period of %p is refused and nothing is requested', async period => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+        await expect(fetchPeriod(period)).rejects.toThrow('Timeframe should be a positive whole number of minutes')
+        expect(exchange.requested).toEqual([])
+        expect(exchange.provider.__loadMarkets).not.toHaveBeenCalled()
+    })
+
+    test('five-minute candles still work, and the rate market is asked for the 3 candles before as well', async () => {
+        //as in the other tests, five minutes apart: 2 BTC for 200,000 USDT at 0.95, then 1 BTC for 100,000 USDT at 1
+        const {windows} = stubBinance(['USDTUSD', 'BTCUSDT'], {
+            USDTUSD: [binanceKline(start, '1000', '950'), binanceKline(start + 300, '1000', '1000')],
+            BTCUSDT: [binanceKline(start, '2', '200000'), binanceKline(start + 300, '1', '100000')]
+        })
+        const matrix = await fetchPeriod(300)
+        //3 five-minute candles fit into 15 minutes: 900 seconds earlier, 3 candles more
+        expect(windows).toEqual([{symbol: 'USDTUSD', from: start - 900, count: 5}, {symbol: 'BTCUSDT', from: start, count: 2}])
+        expect(matrix.map(slot => slot[0][0].ts)).toEqual([start, start + 300])
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(coins(matrix)).toEqual([20000000n, 10000000n])
+    })
+
+    test.each([['first'], ['combine']])('USDT asked for as an asset reports only the minutes asked for, in %s mode', async marketMode => {
+        const {requested} = stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+        const matrix = await getPriceData(['BTC', 'USDT'], {sources: ['binance'], marketMode})
+        expect(requested).toEqual(['USDTUSD', 'BTCUSDT'])
+        //no trade at start is no sample; the earlier minutes are not handed on
+        expect(matrix.map(slot => slot[1].map(trade => trade.ts))).toEqual([[start], [start + 60]])
+        expect(volumes(matrix, 1)).toEqual([0n, 10000000000n])
+        expect(coins(matrix, 1)).toEqual([0n, 10000000000n])
+        expect(volumes(matrix, 0)).toEqual([1900000000000n, 1000000000000n])
+    })
+
+    test('USDT asked for as an asset keeps its slots when its request fails', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], {...silent, USDTUSD: new RequestError('api.binance.com', {status: 400})})
+        const matrix = await getPriceData(['BTC', 'USDT', 'ETH'], {sources: ['binance']})
+        await settled(exchange)
+        //BTC is blank, its rate failed; USDT is blank as a failed market, one candle per minute asked for
+        const blank = [[[start, 0n, 0n]], [[start + 60, 0n, 0n]]]
+        expect(matrix.map(slot => slot[0].map(trade => [trade.ts, trade.volume, trade.quoteVolume]))).toEqual(blank)
+        expect(matrix.map(slot => slot[1].map(trade => [trade.ts, trade.volume, trade.quoteVolume]))).toEqual(blank)
+        expect(volumes(matrix, 2)).toEqual([30000000000n, 30000000000n])
+    })
+
+    test('no trade for more than 15 minutes: counted as dollars', async () => {
+        //the exchange would not send a minute before the first one asked for; the connector leaves it out if it did
+        stubBinance(['USDTUSD', 'BTCUSDT'], {...silent, USDTUSD: [binanceKline(start - 960, '1000', '950'), binanceKline(start + 60, '1000', '1000')]})
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([2000000000000n, 1000000000000n])
+        expect(line('info', start).rates).toEqual({binance: {USDT: 'no trade (USDTUSD)'}})
+    })
+
+    test('a backfill gives each minute the same figure as a fetch of that minute alone', async () => {
+        const minute = n => start + n * 60
+        //USDT trades 70 minutes before the first minute and in minute 11; BTC trades 1 BTC for 100,000 USDT every minute
+        const klines = {
+            USDTUSD: [binanceKline(minute(-70), '1000', '900'), binanceKline(minute(11), '1000', '950')],
+            BTCUSDT: Array.from({length: 15}, (_, n) => binanceKline(minute(n), '1', '100000'))
+        }
+        const fetch = (from, count) => {
+            stubBinance(['USDTUSD', 'BTCUSDT'], klines)
+            return new ExchangesPriceProvider().getPriceData({assets: ['BTC'], baseAsset: 'USD', from, period: 60, count, options: {batchSize: 0, batchDelay: 0, timeout: 100, sources: ['binance']}})
+        }
+        const backfill = volumes(await fetch(start, 15))
+        //minutes 0 to 10: the trade 70 minutes back is too old, so 100,000 dollars; from minute 11 on, 95,000 dollars
+        expect(backfill).toEqual([...Array(11).fill(1000000000000n), ...Array(4).fill(950000000000n)])
+        const single = []
+        for (let n = 0; n < 15; n++)
+            single.push(...volumes(await fetch(minute(n), 1)))
+        expect(single).toEqual(backfill)
+    })
+
+    test('steps 0 asks for nothing more', async () => {
+        const {windows} = stubBinance(['USDTUSD', 'BTCUSDT'], silent)
+        const matrix = await getPriceData(['BTC'], {sources: ['binance'], conversionSteps: 0})
+        expect(windows).toEqual([{symbol: 'BTCUSDT', from: start, count: 2}])
+        expect(volumes(matrix)).toEqual([2000000000000n, 1000000000000n])
+    })
+})
+
 describe('the log line of the dollar conversion', () => {
     const line = (level, ts) => console[level].mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
     test('one line per minute with each exchange\'s rate', async () => {

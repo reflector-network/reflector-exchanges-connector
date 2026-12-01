@@ -22,7 +22,7 @@ A provider cannot loosen these limits: per-request `maxRedirects`, `maxContentLe
 
 ## Data shape
 
-`getPriceData({assets, baseAsset, from, period, count, options})` returns `count` slots of `assets.length` arrays of `TradeData`. The matrix is dense: a pair or provider that produced nothing contributes zero-volume candles, which the node treats as no data. Candles are placed by their own timestamp, so a minute an exchange omitted is zero and later minutes stay aligned. Unconfirmed candles (OKX, Gate) are attempted up to three times (two retries) with a back-off and then blanked; confirmed candles are kept. Exchange error envelopes returned with HTTP 200 are rejected and every numeric field is validated before it is parsed.
+`getPriceData({assets, baseAsset, from, period, count, options})` returns `count` slots of `assets.length` arrays of `TradeData`. `period` is a positive whole number of minutes, at most 60, given in seconds as a number; any other value throws. The matrix is dense: a pair or provider that produced nothing contributes zero-volume candles, which the node treats as no data. Candles are placed by their own timestamp, so a minute an exchange omitted is zero and later minutes stay aligned. Unconfirmed candles (OKX, Gate) are attempted up to three times (two retries) with a back-off and then blanked; confirmed candles are kept. Exchange error envelopes returned with HTTP 200 are rejected and every numeric field is validated before it is parsed.
 
 The whole fetch has a 45 s limit (`options.deadline`, in milliseconds). When it runs out, `getPriceData` returns what has answered; every pair still running gets the same zero-volume candles as a failed request, and a warning names the exchange and how many pairs were left out. In `combine` mode a pair is still running until all of its markets have answered. No new batch or retry starts after the limit. So an exchange that hangs or fails slowly costs only its own data, and the other exchanges' data still reaches the node in time.
 
@@ -71,11 +71,13 @@ The routes as the market lists stood on 2026-11-26:
 | Crypto.com | Direct | Two steps if it lists a USDT/USDC market (not checked), else none |
 | KuCoin, Gate | None | None |
 
-There are three cases without a rate. The amounts are then reported as they are, as dollars, except in the last case:
+There are three cases without a rate of the minute's own:
 
-- **No rate market:** the exchange has no route for the coin.
-- **No trade:** a market of the route had no trade in that minute. That minute is counted as dollars.
+- **No rate market:** the exchange has no route for the coin. The amounts are reported as they are, as dollars.
+- **No trade:** a market of the route had no trade in that minute. The minute is converted with the exchange's most recent rate, if it is no more than 15 minutes old: the latest earlier minute in which every market of the route has a confirmed candle with a trade, at most 15 minutes before the minute. A minute is never converted with a later one, and a rate in two steps comes from one minute in which both markets traded, never one minute for each. If there is no such minute, the minute is counted as dollars.
 - **Blank:** a request of the route failed, or its candle for the minute is unconfirmed, or it was still running when the fetch limit came. The markets it converts are reported with zero volume for that minute, and they are not requested when the failure is already known. Counting them as dollars could publish a wrong price.
+
+The earlier minutes come from the same request: a route's market is asked for the minutes of the fetch and the 15 minutes before the first of them, so 16 candles for one minute. Nothing is remembered between fetches, so a restarted node gets the same rate for a minute as a node that never stopped, and a minute gets the same rate whether it is fetched alone or among others. With candles longer than a minute, the look-back is the candles that fit into 15 minutes. The exchange must answer `count` plus 15 candles in one request; `reflector-node` asks for at most 15 minutes, so at most 30 candles. A pair whose own market is a route's market (USDT or USDC asked for as an asset) still reports only the minutes asked for. The 15 minutes are fixed in the connector; there is no option for them.
 
 `options.conversionSteps` sets how far the connector goes:
 
@@ -87,18 +89,19 @@ Any other value throws. Every node must use the same value, since it changes the
 
 The route's markets are requested first, in the first batch or batches, before the markets they convert, and a market that is both a rate market and an asset's market is requested once. Nothing waits for them: a slow rate request holds back only the pairs it converts. A pair whose rate is still running at the fetch limit is left blank, like any pair still running. Rate requests get the same retries as any market.
 
-Once per minute of a fetch, after the exchanges have answered, the connector logs one line with the minute (`ts`, the start of the minute, in seconds, as the candles carry it) and, for each exchange that needed a rate, what each coin used. It is written with `console.warn` when any coin is blank, otherwise with `console.info`. No line is written when no exchange needed a rate. The rate in the line is for reading only; nothing computes with it. An exchange that failed as a whole is left out. The four texts:
+Once per minute of a fetch, after the exchanges have answered, the connector logs one line with the minute (`ts`, the start of the minute, in seconds, as the candles carry it) and, for each exchange that needed a rate, what each coin used. It is written with `console.warn` when any coin is blank, otherwise with `console.info`. No line is written when no exchange needed a rate. The rate in the line is for reading only; nothing computes with it. An exchange that failed as a whole is left out. The texts:
 
 ```
 {msg: 'Dollar conversion', ts: 1700000000, rates: {
     binance: {USDT: '0.9500000 (USDTUSD)'},
     okx: {USDC: '0.9500000 (USDC-USDT, USDT-USD)'},
+    bybit: {USDT: '0.9990000 (USDTUSD, 12 min old)'},
     kucoin: {USDT: 'no rate market'},
-    bybit: {USDT: 'no trade (USDTUSD)'},
+    whitebit: {USDT: 'no trade (USDT_USD)'},
     kraken: {USDT: 'blank (USDTUSD)'}}}
 ```
 
-The rate has 7 decimals, rounded down, and names the markets it came from. With the `blank` text in it, the line is a warning. For a rate in two steps, `no trade` and `blank` list both markets, the market between the two coins first, and do not say which of the two had no trade or failed.
+The rate has 7 decimals, rounded down, and names the markets it came from. When the rate is not the minute's own, the same text also says how many minutes old it is (`bybit` above); `no trade` means there was no rate in the 15 minutes either. With the `blank` text in it, the line is a warning. For a rate in two steps, `no trade` and `blank` list both markets, the market between the two coins first, and do not say which of the two had no trade or failed.
 
 ## Batches
 

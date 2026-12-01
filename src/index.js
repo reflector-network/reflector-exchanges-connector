@@ -15,7 +15,7 @@ const Pair = require('./models/pair')
 const TradeData = require('./models/trade-data')
 const PriceProviderBase = require('./providers/price-provider-base')
 const RequestError = require('./providers/request-error')
-const {convertCandles, getRoute, describeRate, stablecoins} = require('./conversion')
+const {convertCandles, getRoute, describeRate, stablecoins, rateLookback} = require('./conversion')
 
 /**
  * @typedef {import('./models/trade-data')} TradeData
@@ -354,9 +354,11 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
  * every pair that has answered. A pair settles when the last of its markets has answered and, for a market priced in
  * USDT or USDC, the markets of that coin's rate route too; each market is converted to dollars then, before the pair's
  * markets are merged. The rate markets head the request list and share its batches, and a batch waits for its asset
- * requests only, so a slow rate request holds back nothing that does not need it. A market is requested once, also when
- * two requested pairs resolve to it or when it is both a rate market and an asset's market. No batch starts after the
- * deadline.
+ * requests only, so a slow rate request holds back nothing that does not need it. A rate market is asked for the
+ * candles that fit into the `rateLookback` minutes before `timestamp` as well, in the same request, so a minute without
+ * a trade can take the most recent rate. A market is requested once, also when two requested pairs resolve to it or
+ * when it is both a rate market and an asset's market; the asset then reports only its `count` candles from
+ * `timestamp`. No batch starts after the deadline.
  * @param {PriceProviderBase} provider - provider to fetch from
  * @param {Pair[]} pairs - pairs to fetch
  * @param {number} timestamp - first candle timestamp in seconds
@@ -369,11 +371,17 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
  * @param {number} deadlineAt - epoch milliseconds after which no new work starts
  * @param {{routes: Map, candles: Map}} [conversion] - receives `routes`, the route of each coin a selected market is
  * priced in (`Route`, or null when the exchange has none), by coin, empty with steps 0; and `candles`, the candles of
- * each rate market that has answered (`TradeData[]`, or null when its request failed), by symbol
+ * each rate market that has answered (`TradeData[]`, or null when its request failed), by symbol, the earlier candles
+ * included
  * @returns {Promise<boolean>} false if the provider failed as a whole
  */
 async function getProviderTradesData(provider, pairs, timestamp, timeframe, count, options, slots, deadlineAt, conversion = {}) {
     const {batchSize, batchDelay, timeout, marketMode, conversionSteps} = options
+    //the candles a market is asked for: an asset market the candles asked for, a rate market the candles that fit into
+    //the look-back before them as well. none without a timeframe above 0, so the window is never endless or negative
+    const lookbackCandles = timeframe > 0 ? Math.floor(rateLookback / timeframe) : 0
+    const assetWindow = {from: timestamp, count}
+    const rateWindow = {from: timestamp - lookbackCandles * timeframe * 60, count: count + lookbackCandles}
     //both exist even when the provider fails as a whole
     const routes = conversion.routes = new Map()
     conversion.candles = new Map()
@@ -398,7 +406,7 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             if (fetches.has(market.symbol))
                 return
             //claimed: sent, or answered without a request; candles stay undefined until the item is resolved
-            const item = {pair, market, rate, claimed: false, candles: undefined}
+            const item = {pair, market, rate, window: rate ? rateWindow : assetWindow, claimed: false, candles: undefined}
             //each item is resolved exactly once: by its request, as failed without one, or as unsent after the last
             //batch; pairsSettled finishes only because of that
             item.promise = new Promise(resolve => {
@@ -427,7 +435,11 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
         const settleRequest = async ({pair, market}) => {
             if (!market) //no request: zero candles, or identity candles for a pair of an asset with itself
                 return fetchMarketTradesData(provider, pair, null, timestamp, timeframe, count, timeout, deadlineAt)
-            const candles = await fetches.get(market.symbol).promise
+            const item = fetches.get(market.symbol)
+            let candles = await item.promise
+            //a pair whose own market is a rate market reports the candles asked for only: the merge reads them by position
+            if (item.rate && candles)
+                candles = candles.filter(candle => candle.ts >= timestamp)
             const route = routeOf(market)
             if (candles === undefined || route === undefined)
                 return candles
@@ -448,7 +460,7 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             item.claimed = true
             //fetchMarketTradesData rejects only when a provider rejects with something that is not an error; the market then
             //counts as failed
-            fetchMarketTradesData(provider, item.pair, item.market, timestamp, timeframe, count, timeout, deadlineAt)
+            fetchMarketTradesData(provider, item.pair, item.market, item.window.from, timeframe, item.window.count, timeout, deadlineAt)
                 .then(item.resolve, error => {
                     item.resolve(null)
                     console.warn(`Failed to get data for ${item.pair.name} (${item.market.symbol}) from ${provider.name}: ${failureReason(error)}`)
@@ -535,8 +547,9 @@ class ExchangesPriceProvider {
         if (assets.length === 0)
             return []
         const pairs = getPairs(assets, baseAsset)
-        if (period % 60 !== 0) {
-            throw new Error('Timeframe should be whole minutes')
+        //a positive whole number of minutes, given as a number of seconds: 0, a negative value, NaN or a string is refused
+        if (!Number.isInteger(period) || period <= 0 || period % 60 !== 0) {
+            throw new Error('Timeframe should be a positive whole number of minutes')
         }
         period = period / 60
         if (period > 60) {

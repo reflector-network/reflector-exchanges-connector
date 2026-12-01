@@ -5,11 +5,31 @@ const ExchangesPriceProvider = require('../src')
 const start = 1700000000
 
 /**
+ * The first candle and the number of candles a klines request asks for. Binance sends the first candle as `startTime`;
+ * OKX sends the candle before it as `before`, with the candle length in `bar`. Both send the number as `limit`.
+ * @param {URLSearchParams} params - the request's query
+ * @returns {{from: number, count: number}} `from` in seconds; undefined for another request format
+ */
+function requestWindow(params) {
+    const count = Number(params.get('limit'))
+    if (params.has('startTime'))
+        return {from: Number(params.get('startTime')) / 1000, count}
+    if (params.has('before')) {
+        const bar = params.get('bar')
+        const minutes = bar === '1h' ? 60 : parseInt(bar, 10)
+        return {from: Number(params.get('before')) / 1000 + minutes * 60, count}
+    }
+    return {from: undefined, count}
+}
+
+/**
  * Answers the provider's requests from a table instead of the network and records them.
  * @param {string} name - provider name
  * @param {string[]} markets - market list the exchange reports
  * @param {Function} answer - response payload for a market symbol, or a promise of it; may throw or reject
- * @returns {{provider: PriceProviderBase, requested: string[], startedAt: number[], maxInFlight: Function}}
+ * @returns {{provider: PriceProviderBase, requested: string[], windows: Array<{symbol: string, from: number, count: number}>, startedAt: number[], maxInFlight: Function}}
+ * `windows`: per request, in the order of `requested`, the symbol with the first candle (seconds) and the number of
+ * candles asked for
  */
 function stubExchange(name, markets, answer) {
     const [provider] = ExchangesPriceProvider.providers.filter(p => p.name === name)
@@ -17,6 +37,7 @@ function stubExchange(name, markets, answer) {
     provider.cachedMarkets = {} //drops markets resolved by an earlier test, also when the stub's reload fails
     jest.spyOn(provider, '__loadMarkets').mockResolvedValue(markets)
     const requested = []
+    const windows = []
     const startedAt = []
     let inFlight = 0
     let maxInFlight = 0
@@ -24,6 +45,7 @@ function stubExchange(name, markets, answer) {
         const params = new URL(url).searchParams
         const symbol = params.get('symbol') ?? params.get('instId')
         requested.push(symbol)
+        windows.push({symbol, ...requestWindow(params)})
         startedAt.push(Date.now())
         inFlight++
         maxInFlight = Math.max(maxInFlight, inFlight)
@@ -34,7 +56,7 @@ function stubExchange(name, markets, answer) {
             inFlight--
         }
     })
-    return {provider, requested, startedAt, maxInFlight: () => maxInFlight}
+    return {provider, requested, windows, startedAt, maxInFlight: () => maxInFlight}
 }
 
 /**
