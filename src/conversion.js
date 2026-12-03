@@ -165,11 +165,18 @@ function getRoute(provider, coin, steps) {
  * @param {Map<string, TradeData[]|null>} candles - the route markets that have answered, by symbol
  * @param {number} ts - the minute, in seconds
  * @param {number} [lookback] - minutes back an earlier rate may be taken from; see getRate
- * @return {{outcome: string, text: string}} the outcome of getRate and its text, with the age of a rate that is not
- * the minute's own; for the log only
+ * @param {Map<string, boolean|undefined>} [status] - whether each route market is tradable, by symbol; undefined when
+ * the exchange did not answer
+ * @return {{outcome: string, text: string}} 'not tradable' with the route markets that are not tradable, in route
+ * order; otherwise the outcome of getRate and its text, with the age of a rate that is not the minute's own; for the
+ * log only
  * @throws {Error} when `lookback` is not a whole number of minutes from 0 upward
  */
-function describeRate(route, candles, ts, lookback = rateLookback) {
+function describeRate(route, candles, ts, lookback = rateLookback, status = new Map()) {
+    checkLookback(lookback)
+    const closed = route ? route.map(leg => leg.market.symbol).filter(symbol => status.get(symbol) === false) : []
+    if (closed.length > 0)
+        return {outcome: 'not tradable', text: `not tradable (${closed.join(', ')})`}
     const rate = getRate(route && route.map(leg => candles.get(leg.market.symbol)), ts, lookback)
     const symbols = route ? route.map(leg => leg.market.symbol).join(', ') : ''
     const age = rate.age > 0 ? `, ${rate.age} min old` : ''

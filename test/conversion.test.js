@@ -203,4 +203,12 @@ describe('the text of the log line', () => {
         expect(describeRate(route(['USDTUSD']), new Map(), start)).toEqual({outcome: 'blank', text: 'blank (USDTUSD)'})
         expect(describeRate(route(['USDTUSD']), new Map([['USDTUSD', null]]), start)).toEqual({outcome: 'blank', text: 'blank (USDTUSD)'})
     })
+    test('10. a market of the route that is not tradable', () => {
+        const candles = new Map([['USDC-USDT', [candle(9500000000n, 10000000000n)]], ['USDT-USD', [candle(5n, 5n)]]])
+        expect(describeRate(route(['USDTUSD']), new Map(), start, 60, new Map([['USDTUSD', false]]))).toEqual({outcome: 'not tradable', text: 'not tradable (USDTUSD)'})
+        expect(describeRate(route(['USDC-USDT', 'USDT-USD']), candles, start, 60, new Map([['USDC-USDT', true], ['USDT-USD', false]]))).toEqual({outcome: 'not tradable', text: 'not tradable (USDT-USD)'})
+        expect(describeRate(route(['USDC-USDT', 'USDT-USD']), candles, start, 60, new Map([['USDC-USDT', false], ['USDT-USD', false]]))).toEqual({outcome: 'not tradable', text: 'not tradable (USDC-USDT, USDT-USD)'})
+        expect(describeRate(route(['USDT-USD']), candles, start, 60, new Map([['USDT-USD', undefined]]))).toEqual({outcome: 'rate', text: '1.0000000 (USDT-USD)'})
+        expect(describeRate(null, new Map(), start, 60, new Map())).toEqual({outcome: 'no rate market', text: 'no rate market'})
+    })
 })

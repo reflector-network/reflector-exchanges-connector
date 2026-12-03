@@ -27,11 +27,14 @@ function requestWindow(params) {
  * @param {string} name - provider name
  * @param {string[]} markets - market list the exchange reports
  * @param {Function} answer - response payload for a market symbol, or a promise of it; may throw or reject
- * @returns {{provider: PriceProviderBase, requested: string[], windows: Array<{symbol: string, from: number, count: number}>, startedAt: number[], maxInFlight: Function}}
+ * @param {Function} [status] - whether a market symbol is tradable, or a promise of it; may throw or reject. Without it
+ * every market is tradable
+ * @returns {{provider: PriceProviderBase, requested: string[], windows: Array<{symbol: string, from: number, count: number}>, startedAt: number[], maxInFlight: Function, statusRequested: string[]}}
  * `windows`: per request, in the order of `requested`, the symbol with the first candle (seconds) and the number of
- * candles asked for
+ * candles asked for. `statusRequested`: the symbols whose market status was asked for, in order; those requests do not
+ * go through `__makeRequest`, so they are not in `requested`, `windows`, `startedAt` or `maxInFlight`
  */
-function stubExchange(name, markets, answer) {
+function stubExchange(name, markets, answer, status) {
     const [provider] = ExchangesPriceProvider.providers.filter(p => p.name === name)
     provider.markets = [] //forces a reload through the stub
     provider.cachedMarkets = {} //drops markets resolved by an earlier test, also when the stub's reload fails
@@ -56,7 +59,13 @@ function stubExchange(name, markets, answer) {
             inFlight--
         }
     })
-    return {provider, requested, windows, startedAt, maxInFlight: () => maxInFlight}
+    const statusRequested = []
+    jest.spyOn(provider, 'isMarketTradable').mockImplementation(symbol => {
+        statusRequested.push(symbol)
+        //a promise in every case: a status function that throws rejects it, as a failed request would
+        return new Promise(resolve => resolve(status ? status(symbol) : true))
+    })
+    return {provider, requested, windows, startedAt, maxInFlight: () => maxInFlight, statusRequested}
 }
 
 /**

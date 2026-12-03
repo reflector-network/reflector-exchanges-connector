@@ -267,6 +267,28 @@ function failureReason(error) {
 }
 
 /**
+ * Asks once whether a rate market is tradable. A request that fails, times out or throws is no answer: it is written as
+ * a warning and the promise still resolves, also when the warning cannot be written and when it settles after the
+ * fetch has returned.
+ * @param {PriceProviderBase} provider - exchange to ask
+ * @param {string} symbol - the exchange's own symbol of the market
+ * @param {number} timeout - request timeout in milliseconds
+ * @returns {Promise<boolean|undefined>} true when tradable; false when not tradable or the exchange does not have the
+ * market; undefined when there was no answer
+ */
+async function getMarketStatus(provider, symbol, timeout) {
+    try {
+        return await provider.isMarketTradable(symbol, timeout)
+    } catch (error) {
+        try {
+            console.warn(`Failed to get the market status of ${symbol} from ${provider.name}: ${failureReason(error)}`)
+        } catch (e) { //a warning that fails changes nothing: there was still no answer
+        }
+        return undefined
+    }
+}
+
+/**
  * Turns the candles of a pair's markets into the provider's `count` candles for the pair, so the aggregated matrix
  * stays dense. Each minute is the exact sum of the confirmed candles of the markets that returned data: a market that
  * failed, or a candle still unconfirmed, is left out, and a minute with nothing left is blank. A node that missed a
@@ -358,7 +380,9 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
  * candles that fit into the `rateLookback` minutes before `timestamp` as well, in the same request, so a minute without
  * a trade can take the most recent rate. A market is requested once, also when two requested pairs resolve to it or
  * when it is both a rate market and an asset's market; the asset then reports only its `count` candles from
- * `timestamp`. No batch starts after the deadline.
+ * `timestamp`. A rate market is also asked once whether it is tradable, when its candles are first requested; it has
+ * answered only once both requests have. A route with a market that is not tradable gives no rate for this fetch, so
+ * the markets it converts are reported as fetched, as with no rate market. No batch starts after the deadline.
  * @param {PriceProviderBase} provider - provider to fetch from
  * @param {Pair[]} pairs - pairs to fetch
  * @param {number} timestamp - first candle timestamp in seconds
@@ -369,10 +393,11 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
  * conversion steps (0, 1 or 2; nothing is converted when it is missing)
  * @param {Array<TradeData[]>} slots - receives the trades data of each pair
  * @param {number} deadlineAt - epoch milliseconds after which no new work starts
- * @param {{routes: Map, candles: Map}} [conversion] - receives `routes`, the route of each coin a selected market is
- * priced in (`Route`, or null when the exchange has none), by coin, empty with steps 0; and `candles`, the candles of
- * each rate market that has answered (`TradeData[]`, or null when its request failed), by symbol, the earlier candles
- * included
+ * @param {{routes: Map, candles: Map, status: Map}} [conversion] - receives `routes`, the route of each coin a selected
+ * market is priced in (`Route`, or null when the exchange has none), by coin, empty with steps 0; `candles`, the candles
+ * of each rate market that has answered (`TradeData[]`, or null when its request failed), by symbol, the earlier candles
+ * included; and `status`, by symbol, whether each rate market is tradable: true or false, or undefined when there was
+ * no answer; set before the market's candles
  * @returns {Promise<boolean>} false if the provider failed as a whole
  */
 async function getProviderTradesData(provider, pairs, timestamp, timeframe, count, options, slots, deadlineAt, conversion = {}) {
@@ -382,9 +407,10 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
     const lookbackCandles = timeframe > 0 ? Math.floor(rateLookback / timeframe) : 0
     const assetWindow = {from: timestamp, count}
     const rateWindow = {from: timestamp - lookbackCandles * timeframe * 60, count: count + lookbackCandles}
-    //both exist even when the provider fails as a whole
+    //all three exist even when the provider fails as a whole
     const routes = conversion.routes = new Map()
     conversion.candles = new Map()
+    conversion.status = new Map()
     //defence in depth: every callee swallows its own failures today, so this cannot fire unless a future provider throws synchronously
     try {
         await ensureMarketLoaded(provider, timeout, deadlineAt)
@@ -405,12 +431,18 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
         const enqueue = (pair, market, rate) => {
             if (fetches.has(market.symbol))
                 return
-            //claimed: sent, or answered without a request; candles stay undefined until the item is resolved
-            const item = {pair, market, rate, window: rate ? rateWindow : assetWindow, claimed: false, candles: undefined}
+            //claimed: sent, or answered without a request; candles and status stay undefined until the item is resolved
+            const item = {
+                pair, market, rate, window: rate ? rateWindow : assetWindow, claimed: false, candles: undefined, status: undefined
+            }
             //each item is resolved exactly once: by its request, as failed without one, or as unsent after the last
-            //batch; pairsSettled finishes only because of that
+            //batch; pairsSettled finishes only because of that. a rate market's status is stored before it resolves
             item.promise = new Promise(resolve => {
-                item.resolve = candles => {
+                item.resolve = (candles, status) => {
+                    if (rate) {
+                        item.status = status
+                        conversion.status.set(market.symbol, status)
+                    }
                     item.candles = candles
                     if (rate && candles !== undefined)
                         conversion.candles.set(market.symbol, candles)
@@ -431,6 +463,8 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
                 enqueue(pair, market, false)
         }
         const routeOf = market => routes.get(market.quote) //undefined: nothing to convert; null: no rate market
+        //true when a market of the route is not tradable; a market's status is known once it has answered
+        const notTradable = route => route.some(leg => fetches.get(leg.market.symbol).status === false)
         //a market's candles once its own answer and the answers of its route are in; undefined when it was never requested
         const settleRequest = async ({pair, market}) => {
             if (!market) //no request: zero candles, or identity candles for a pair of an asset with itself
@@ -444,7 +478,9 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             if (candles === undefined || route === undefined)
                 return candles
             const routeCandles = route && await Promise.all(route.map(leg => fetches.get(leg.market.symbol).promise))
-            return convertCandles(candles, routeCandles)
+            //every market of the route has answered, its status included. one that is not tradable leaves the coin without
+            //a rate market for this fetch: the candles are reported as fetched in every minute, as with no rate market
+            return convertCandles(candles, routeCandles && !notTradable(route) ? routeCandles : null)
         }
         //a pair without a market is answered here without a request, so it takes no batch slot
         const pairsDone = pairs.map(async (_, pairIndex) => {
@@ -458,17 +494,29 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
         pairsSettled.catch(() => {})
         const start = item => {
             item.claimed = true
+            //a rate market is asked once per fetch whether it is tradable, together with its candles: the same timeout, no
+            //retry and no batch slot of its own. the promise never rejects
+            const status = item.rate ? getMarketStatus(provider, item.market.symbol, timeout) : undefined
+            //the item resolves once both requests have answered, whichever answers first
+            const answer = candles => Promise.resolve(status).then(tradable => item.resolve(candles, tradable))
             //fetchMarketTradesData rejects only when a provider rejects with something that is not an error; the market then
             //counts as failed
             fetchMarketTradesData(provider, item.pair, item.market, item.window.from, timeframe, item.window.count, timeout, deadlineAt)
-                .then(item.resolve, error => {
-                    item.resolve(null)
+                .then(answer, error => {
+                    answer(null)
                     console.warn(`Failed to get data for ${item.pair.name} (${item.market.symbol}) from ${provider.name}: ${failureReason(error)}`)
                 })
         }
-        //a rate request that has already failed as a whole blanks what it converts, so those markets are not requested
-        const routeFailed = item => !item.rate && (routeOf(item.market) ?? [])
-            .some(leg => fetches.get(leg.market.symbol).candles === null)
+        //a rate request that has already failed as a whole blanks what it converts, so those markets are not requested.
+        //known only once every market of the route has answered, its status included: a route with a market that is not
+        //tradable gives no rate, so the markets it converts are requested and reported as fetched
+        const routeFailed = item => {
+            const route = item.rate ? null : routeOf(item.market)
+            if (!route)
+                return false
+            const legs = route.map(leg => fetches.get(leg.market.symbol))
+            return legs.every(leg => leg.candles !== undefined) && legs.some(leg => leg.candles === null) && !notTradable(route)
+        }
         //answers such markets as failed, without a request, and returns the rest
         const withoutFailedRoutes = items => items.filter(item => {
             if (!routeFailed(item))
@@ -504,7 +552,8 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
 /**
  * Writes one line per minute with the rate each exchange used for each coin, or why it had none. For reading only.
  * Reads the exchanges' state as it is, so it must run in the same synchronous step as the matrix is built from.
- * @param {Array<{provider: PriceProviderBase, conversion: {routes: Map, candles: Map}, failed: boolean}>} providersData - the exchanges after the wait
+ * A coin that is blank or whose rate market is not tradable makes the line a warning.
+ * @param {Array<{provider: PriceProviderBase, conversion: {routes: Map, candles: Map, status: Map}, failed: boolean}>} providersData - the exchanges after the wait
  * @param {number} from - first candle timestamp in seconds
  * @param {number} period - timeframe in minutes
  * @param {number} count - number of candles
@@ -516,21 +565,21 @@ function logConversion(providersData, from, period, count) {
         try {
             const ts = from + i * period * 60
             const rates = {}
-            let blank = false
+            let warning = false
             for (const {provider, conversion, failed} of providersData) {
                 if (failed || conversion.routes.size === 0)
                     continue
                 const coins = {}
                 for (const [coin, route] of conversion.routes) {
-                    const {outcome, text} = describeRate(route, conversion.candles, ts)
+                    const {outcome, text} = describeRate(route, conversion.candles, ts, rateLookback, conversion.status)
                     coins[coin] = text
-                    if (outcome === 'blank')
-                        blank = true
+                    if (outcome === 'blank' || outcome === 'not tradable')
+                        warning = true
                 }
                 rates[provider.name] = coins
             }
             if (Object.keys(rates).length > 0)
-                console[blank ? 'warn' : 'info']({msg: 'Dollar conversion', ts, rates})
+                console[warning ? 'warn' : 'info']({msg: 'Dollar conversion', ts, rates})
         } catch (error) {
             console.warn(`Dollar conversion line failed: ${failureReason(error)}`)
         }

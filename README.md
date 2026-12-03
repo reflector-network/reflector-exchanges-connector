@@ -71,13 +71,18 @@ The routes as the market lists stood on 2026-11-26. The "Two steps" entries appl
 | Crypto.com | Direct | Two steps if it lists a USDT/USDC market (not checked), else none |
 | KuCoin, Gate | None | None |
 
-There are three cases without a rate of the minute's own:
+There are four cases without a rate of the minute's own:
 
 - **No rate market:** the exchange has no route for the coin. The amounts are reported as they are, as dollars.
 - **No trade:** a market of the route had no trade in that minute. The minute is converted with the exchange's most recent rate, if it is no more than 15 minutes old: the latest earlier minute in which every market of the route has a confirmed candle with a trade, at most 15 minutes before the minute. A minute is never converted with a later one, and a rate in two steps comes from one minute in which both markets traded, never one minute for each. If there is no such minute, the minute is counted as dollars.
 - **Blank:** a request of the route failed, or its candle for the minute is unconfirmed, or it was still running when the fetch limit came. The markets it converts are reported with zero volume for that minute, and they are not requested when the failure is already known. Counting them as dollars could publish a wrong price.
+- **Rate market not tradable:** each fetch asks the exchange whether each market of the route is tradable, by the field its market list is filtered on. When one is not, or the exchange no longer has it, the coin has no rate market for that fetch and the amounts are reported as they are, as dollars. When the exchange does not answer, the route stands and a warning is written.
 
-The earlier minutes come from the same request: a route's market is asked for the minutes of the fetch and the 15 minutes before the first of them, so 16 candles for one minute. Nothing is remembered between fetches, so a restarted node gets the same rate for a minute as a node that never stopped, and a minute gets the same rate whether it is fetched alone or among others. With candles longer than a minute, the look-back is the candles that fit into 15 minutes. The exchange must answer `count` plus 15 candles in one request; `reflector-node` asks for at most 15 minutes, so at most 30 candles. A pair whose own market is a route's market (USDT or USDC asked for as an asset) still reports only the minutes asked for. The 15 minutes are fixed in the connector; there is no option for them.
+Binance, Bitget, Bybit, Coinbase, Kraken and OKX are asked about the one market. The other exchanges can only send their whole market list; it is read for this answer only and does not replace the list the markets are selected from. Today that is Bitstamp, Crypto.com and WhiteBIT, since KuCoin and Gate have no rate market (see the table above). The status request goes out with the market's first candle request and takes no batch slot. It gets the fetch's `timeout` and, like any request, is tried on each gateway in turn and, with `useCurrentProvider`, on the local host last (see "Requests"), so it can take up to the timeout times their number. It has no retries of its own. A fetch of several minutes uses one answer for all of its minutes, and the answer is not kept for the next fetch. A market that is not tradable gives no rate also when its candle request failed, so a market the exchange has removed does not blank the coin once the exchange's answer arrives. A rate market has answered only when both of its requests have, so the pairs it converts wait for the status request while it runs, and are still running at the fetch limit if it is. A pair whose own market is a route's market (USDT or USDC asked for as an asset) reads that same market, which is requested once, so it waits for the status request too, and is left out if the status request is still running at the fetch limit. The status does not change its figures.
+
+Binance and Bitget answer HTTP 400 and Coinbase HTTP 404 for a market they do not have. Gateway 1.0.7 and earlier answer 502 for any error of the exchange, so when the connector reaches the exchange only through such gateways, the status request fails on each of them and there is no answer. The route stands, the removed market's candle request fails the same way, and the markets it converts are blank until the next hourly reload of the market list drops the market. Directly, or through a gateway that passes 400 and 404 on, the answer arrives and the amounts are counted as dollars. Bybit, Kraken and OKX answer 200 for a market they do not have, and a market that is listed but not trading is a 200 answer on every exchange, so neither case is affected.
+
+The earlier minutes come from the same request: a route's market is asked for the minutes of the fetch and the 15 minutes before the first of them, so 16 candles for one minute. Nothing is remembered between fetches, so a restarted node gets the same rate for a minute as a node that never stopped, and a minute gets the same rate whether it is fetched alone or among others. There is one exception: the status of a rate market is the exchange's answer at the moment of the fetch. After a rate market stops or resumes trading, a fetch of several minutes, such as a restarted node's backfill, treats its earlier minutes by the current status, while a node that fetched those minutes one at a time treated each of them by the status when it was fetched. With candles longer than a minute, the look-back is the candles that fit into 15 minutes. The exchange must answer `count` plus 15 candles in one request; `reflector-node` asks for at most 15 minutes, so at most 30 candles. A pair whose own market is a route's market (USDT or USDC asked for as an asset) still reports only the minutes asked for. The 15 minutes are fixed in the connector; there is no option for them.
 
 `options.conversionSteps` sets how far the connector goes:
 
@@ -89,7 +94,7 @@ Any other value throws. Every node must use the same value, since it changes the
 
 The route's markets are requested first, in the first batch or batches, before the markets they convert, and a market that is both a rate market and an asset's market is requested once. Nothing waits for them: a slow rate request holds back only the pairs it converts. A pair whose rate is still running at the fetch limit is left blank, like any pair still running. Rate requests get the same retries as any market.
 
-Once per minute of a fetch, after the exchanges have answered, the connector logs one line with the minute (`ts`, the start of the minute, in seconds, as the candles carry it) and, for each exchange that needed a rate, what each coin used. It is written with `console.warn` when any coin is blank, otherwise with `console.info`. No line is written when no exchange needed a rate. The rate in the line is for reading only; nothing computes with it. An exchange that failed as a whole is left out. The texts:
+Once per minute of a fetch, after the exchanges have answered, the connector logs one line with the minute (`ts`, the start of the minute, in seconds, as the candles carry it) and, for each exchange that needed a rate, what each coin used. It is written with `console.warn` when any coin is blank or its rate market is not tradable, otherwise with `console.info`. No line is written when no exchange needed a rate. The rate in the line is for reading only; nothing computes with it. An exchange that failed as a whole is left out. The texts:
 
 ```
 {msg: 'Dollar conversion', ts: 1700000000, rates: {
@@ -97,11 +102,12 @@ Once per minute of a fetch, after the exchanges have answered, the connector log
     okx: {USDC: '0.9500000 (USDC-USDT, USDT-USD)'},
     bybit: {USDT: '0.9990000 (USDTUSD, 12 min old)'},
     kucoin: {USDT: 'no rate market'},
-    whitebit: {USDT: 'no trade (USDT_USD)'},
-    kraken: {USDT: 'blank (USDTUSD)'}}}
+    bitstamp: {USDT: 'no trade (usdtusd)'},
+    kraken: {USDT: 'blank (USDTUSD)'},
+    whitebit: {USDT: 'not tradable (USDT_USD)'}}}
 ```
 
-The rate has 7 decimals, rounded down, and names the markets it came from. When the rate is not the minute's own, the same text also says how many minutes old it is (`bybit` above); `no trade` means there was no rate in the 15 minutes either. With the `blank` text in it, the line is a warning. For a rate in two steps, `no trade` and `blank` list both markets, the market between the two coins first, and do not say which of the two had no trade or failed.
+The rate has 7 decimals, rounded down, and names the markets it came from. When the rate is not the minute's own, the same text also says how many minutes old it is (`bybit` above); `no trade` means there was no rate in the 15 minutes either. With a `blank` or `not tradable` text in it, the line is a warning. For a rate in two steps, `no trade` and `blank` list both markets, the market between the two coins first, and do not say which of the two had no trade or failed. `not tradable` names only the markets that are not tradable, in the same order.
 
 ## Batches
 

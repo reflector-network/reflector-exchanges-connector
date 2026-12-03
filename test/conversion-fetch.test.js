@@ -33,8 +33,11 @@ function answers(klines, delays = {}) {
         return klines[symbol]
     }
 }
-const stubBinance = (markets, klines = binance, delays) => stubExchange('binance', markets, answers(klines, delays))
-const stubOkx = (markets, klines = okx) => stubExchange('okx', markets, async symbol => ({code: '0', data: await answers(klines)(symbol)}))
+const stubBinance = (markets, klines = binance, delays, status) => stubExchange('binance', markets, answers(klines, delays), status)
+const stubOkx = (markets, klines = okx, status) => stubExchange('okx', markets, async symbol => ({code: '0', data: await answers(klines)(symbol)}), status)
+const notTradable = symbols => symbol => !symbols.includes(symbol)
+//the status requests of a stubbed exchange, so that none is left running into the next test
+const statusSettled = exchange => Promise.allSettled(exchange.provider.isMarketTradable.mock.results.map(result => result.value))
 const volumes = (matrix, assetIndex = 0) => matrix.map(slot => slot[assetIndex][0].volume)
 const coins = (matrix, assetIndex = 0) => matrix.map(slot => slot[assetIndex][0].quoteVolume)
 //every figure of the matrix: [volume, quoteVolume] of each trade, per asset, per slot
@@ -535,6 +538,126 @@ describe('the most recent rate', () => {
     })
 })
 
+describe('a rate market that is not tradable', () => {
+    test('1. not tradable: counted as dollars in every minute of the fetch, asked once', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT'], binance, {}, notTradable(['USDTUSD']))
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([2000000000000n, 1000000000000n])
+        expect(coins(matrix)).toEqual([20000000n, 10000000n])
+        expect(exchange.statusRequested).toEqual(['USDTUSD'])
+        expect(exchange.provider.isMarketTradable).toHaveBeenCalledWith('USDTUSD', 100)
+        expect(exchange.requested).toEqual(['USDTUSD', 'BTCUSDT'])
+    })
+
+    test('2. tradable: converted as before', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT'])
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(exchange.statusRequested).toEqual(['USDTUSD'])
+    })
+
+    test('3. no answer: converted as before, with a warning', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT'], binance, {}, () => {
+            throw new RequestError('api.binance.com', {status: 500})
+        })
+        const matrix = await getPriceData(['BTC'], {sources: ['binance']})
+        expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+        expect(console.warn).toHaveBeenCalledWith('Failed to get the market status of USDTUSD from binance: Request to api.binance.com failed: HTTP 500')
+        expect(exchange.statusRequested).toEqual(['USDTUSD'])
+    })
+
+    test.each([[{USDTUSD: 30}, 0], [{}, 30]])('4. a market the exchange removed is counted as dollars, not blank, whichever answers first', async (delays, statusDelay) => {
+        const removed = {...binance, USDTUSD: new RequestError('api.binance.com', {status: 400})}
+        const status = async symbol => {
+            await new Promise(resolve => setTimeout(resolve, statusDelay))
+            return symbol !== 'USDTUSD'
+        }
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], removed, delays, status)
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 50})
+        expect(volumes(matrix, 0)).toEqual([2000000000000n, 1000000000000n])
+        expect(volumes(matrix, 1)).toEqual([30000000000n, 30000000000n])
+        expect(exchange.requested).toEqual(['USDTUSD', 'BTCUSDT', 'ETHUSD'])
+    })
+
+    test('5. USDT asked for as an asset is reported as it is', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'], binance, {}, notTradable(['USDTUSD']))
+        const matrix = await getPriceData(['BTC', 'USDT'], {sources: ['binance']})
+        expect(volumes(matrix, 1)).toEqual([9500000000n, 10000000000n])
+        expect(volumes(matrix, 0)).toEqual([2000000000000n, 1000000000000n])
+    })
+
+    test('6. nothing is asked with steps 0 or when nothing is converted', async () => {
+        let exchange = stubBinance(['USDTUSD', 'BTCUSDT'])
+        await getPriceData(['BTC'], {sources: ['binance'], conversionSteps: 0})
+        expect(exchange.statusRequested).toEqual([])
+        exchange = stubBinance(['USDTUSD', 'BTCUSD'])
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(exchange.statusRequested).toEqual([])
+    })
+
+    test('7. two steps: one market of the route that is not tradable is enough', async () => {
+        const exchange = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'], okx, notTradable(['USDT-USD']))
+        const matrix = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
+        expect(volumes(matrix)).toEqual([1200000000n, 1200000000n])
+        expect([...exchange.statusRequested].sort()).toEqual(['USDC-USDT', 'USDT-USD'])
+    })
+
+    test('8. a status request still running at the limit leaves its pairs blank and delivers the rest', async () => {
+        const slow = async () => {
+            await new Promise(resolve => setTimeout(resolve, 400))
+            return true
+        }
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], binance, {}, slow)
+        const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 150})
+        await settled(exchange)
+        await statusSettled(exchange)
+        expect(volumes(matrix, 0)).toEqual([0n, 0n])
+        expect(volumes(matrix, 1)).toEqual([30000000000n, 30000000000n])
+        expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
+    })
+
+    //one batch per market, 30 ms apart: USDC-USDT, then USDT-USD, then EURC-USDC. USDT-USD's status answers before the
+    //EURC-USDC batch starts (0 ms) or after it (100 ms)
+    test.each([[0, false], [100, true]])('8a. two steps, the other market failed: counted as dollars whichever answers first (status after %p ms)', async (statusDelay, eurcFirst) => {
+        const failed = {...okx, 'USDC-USDT': new RequestError('www.okx.com', {status: 400})}
+        let eurcRequested
+        //called during the fetch, once `exchange` is set
+        const status = async symbol => {
+            if (symbol !== 'USDT-USD')
+                return true
+            await new Promise(resolve => setTimeout(resolve, statusDelay))
+            eurcRequested = exchange.requested.includes('EURC-USDC')
+            return false
+        }
+        const exchange = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'], failed, status)
+        const matrix = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2, batchSize: 1, batchDelay: 30})
+        expect(volumes(matrix)).toEqual([1200000000n, 1200000000n])
+        expect(exchange.requested).toEqual(['USDC-USDT', 'USDT-USD', 'EURC-USDC'])
+        //the order really happened
+        expect(eurcRequested).toBe(eurcFirst)
+    })
+
+    test('10. a status warning that cannot be written is still no answer: converted as before, without waiting for the limit', async () => {
+        const exchange = stubBinance(['USDTUSD', 'BTCUSDT'], binance, {}, () => {
+            throw new RequestError('api.binance.com', {status: 500})
+        })
+        //the status warning throws; every other line is written as before
+        console.warn.mockImplementation(line => {
+            if (String(line).startsWith('Failed to get the market status'))
+                throw new Error('log failed')
+        })
+        try {
+            const began = Date.now()
+            const matrix = await getPriceData(['BTC'], {sources: ['binance'], deadline: 2000})
+            expect(volumes(matrix)).toEqual([1900000000000n, 1000000000000n])
+            expect(Date.now() - began).toBeLessThan(1000)
+            expect(exchange.statusRequested).toEqual(['USDTUSD'])
+        } finally {
+            console.warn.mockImplementation(() => {})
+        }
+    })
+})
+
 describe('the log line of the dollar conversion', () => {
     const line = (level, ts) => console[level].mock.calls.map(call => call[0]).find(entry => entry?.msg === 'Dollar conversion' && entry.ts === ts)
     test('one line per minute with each exchange\'s rate', async () => {
@@ -569,6 +692,13 @@ describe('the log line of the dollar conversion', () => {
         await getPriceData(['BTC', 'ETH'], {sources: ['binance'], deadline: 150})
         await settled(exchange)
         expect(line('warn', start).rates.binance.USDT).toBe('blank (USDTUSD)')
+    })
+    test('9. a rate market that is not tradable is a warning that names the market', async () => {
+        stubBinance(['USDTUSD', 'BTCUSDT'], binance, {}, notTradable(['USDTUSD']))
+        await getPriceData(['BTC'], {sources: ['binance']})
+        expect(line('warn', start)).toEqual({msg: 'Dollar conversion', ts: start, rates: {binance: {USDT: 'not tradable (USDTUSD)'}}})
+        expect(line('warn', start + 60).rates.binance.USDT).toBe('not tradable (USDTUSD)')
+        expect(line('info', start)).toBeUndefined()
     })
     test('a failure of the line costs no figure', async () => {
         stubBinance(['USDTUSD', 'BTCUSDT'])
