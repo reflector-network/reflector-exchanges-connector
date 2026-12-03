@@ -58,9 +58,9 @@ A market priced in USDT or USDC reports its amounts in that coin. The connector 
 
 The rate comes from the exchange's own market of the coin against dollars (`USDTUSD` on Binance, `USDT-USD` on OKX). For a minute, the rate is the dollars of that market's candle over its coins. It is never rounded into a number first: the conversion multiplies the amounts as whole numbers (`BigInt`, in units of 0.0000001) and divides once at the end, rounding down. A rate in two steps is one expression with one division, not two conversions in a row. No `Number` is used, so every node gets the same figure to the last digit.
 
-Some exchanges have no market of their own for USDC. With two steps, the connector then goes through the market between the two coins and the other coin's market against dollars: USDC to USDT, then USDT to dollars. The route is chosen from the market list only, so it does not change when a market is quiet for a minute. An exchange with a direct market never falls back to two steps.
+Some exchanges have no market of their own for USDC. With two steps (`conversionSteps: 2`, not the default), the connector then goes through the market between the two coins and the other coin's market against dollars: USDC to USDT, then USDT to dollars. The route is chosen from the market list only, so it does not change when a market is quiet for a minute. An exchange with a direct market never falls back to two steps. With one step, the default, Coinbase and OKX, which have no USDC/USD market, report EURC (78% of its volume) with 1 USDC as 1 dollar.
 
-The routes as the market lists stood on 2026-11-26:
+The routes as the market lists stood on 2026-11-26. The "Two steps" entries apply only with `conversionSteps: 2`:
 
 | Exchange | USDT | USDC |
 | --- | --- | --- |
@@ -82,8 +82,8 @@ The earlier minutes come from the same request: a route's market is asked for th
 `options.conversionSteps` sets how far the connector goes:
 
 - `0`: no conversion; USDT and USDC are read as dollars and no rate is requested.
-- `1`: only the coin's own market against dollars; a coin without one has no rate market.
-- `2` (default): the own market, or else the route through the other coin.
+- `1` (default): only the coin's own market against dollars; a coin without one has no rate market.
+- `2`: the own market, or else the route through the other coin.
 
 Any other value throws. Every node must use the same value, since it changes the volumes the node reports. `reflector-node` passes nothing, so a node runs the default of the connector version it installed.
 

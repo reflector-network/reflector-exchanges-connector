@@ -49,7 +49,7 @@ const {convertCandles, getRoute, describeRate, stablecoins, rateLookback} = requ
  * @property {('first'|'combine')} [marketMode] - read only the first market a source has for a pair (default), or sum
  * the volumes of all its markets for the pair, one per quote currency
  * @property {number} [conversionSteps] - how far a source may go for the dollar rate of a market priced in USDT or USDC:
- * 0 reads those coins as dollars, 1 converts with the coin's own market against dollars only, 2 (default) also goes
+ * 0 reads those coins as dollars, 1 (default) converts with the coin's own market against dollars only, 2 also goes
  * through the other coin when there is no such market. Every node must use the same value
  */
 
@@ -63,7 +63,7 @@ const defaultFetchOptions = {
     sources: ['binance', 'bybit', 'coinbase', 'kraken', 'okx', 'bitstamp', 'cryptocom', 'kucoin', 'bitget', 'whitebit'], //ignore gate for now
     deadline: fetchDeadline,
     marketMode: 'first',
-    conversionSteps: 2
+    conversionSteps: 1
 }
 
 const marketModes = ['first', 'combine']

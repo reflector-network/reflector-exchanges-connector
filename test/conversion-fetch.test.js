@@ -72,6 +72,13 @@ afterEach(() => {
 })
 
 describe('the fetch converts USDT and USDC amounts to dollars', () => {
+    test('by default a coin without a market of its own against dollars is counted as dollars', async () => {
+        const {requested} = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
+        const matrix = await getPriceData(['EURC'], {sources: ['okx']})
+        expect(volumes(matrix)).toEqual([1200000000n, 1200000000n])
+        expect(requested).toEqual(['EURC-USDC'])
+    })
+
     test('a USDT-priced market is converted with the exchange\'s own rate, minute by minute', async () => {
         const {requested} = stubBinance(['USDTUSD', 'BTCUSDT'])
         const matrix = await getPriceData(['BTC'], {sources: ['binance']})
@@ -133,7 +140,7 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
 
     test('two steps go through the other coin', async () => {
         const {requested} = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
-        const matrix = await getPriceData(['EURC'], {sources: ['okx']})
+        const matrix = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
         expect(volumes(matrix)).toEqual([1140000000n, 1140000000n])
         expect(coins(matrix)).toEqual([1000000000n, 1000000000n])
         expect(requested).toEqual(['USDC-USDT', 'USDT-USD', 'EURC-USDC'])
@@ -194,14 +201,14 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
     test('a cross market or a rate market listed the other way round gives the same figure', async () => {
         //120 USDC, at 0.95 USDT, at 0.95 dollars
         stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'], {...okx, 'USDT-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]})
-        const listed = await getPriceData(['EURC'], {sources: ['okx']})
+        const listed = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
         expect(volumes(listed)).toEqual([1083000000n, 1083000000n])
         stubOkx(['EURC-USDC', 'USDT-USDC', 'USD-USDT'], {
             ...okx,
             'USDT-USDC': [okxKline(start, '950', '1000', true), okxKline(start + 60, '950', '1000', true)],
             'USD-USDT': [okxKline(start, '475', '500', true), okxKline(start + 60, '475', '500', true)]
         })
-        const reversed = await getPriceData(['EURC'], {sources: ['okx']})
+        const reversed = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
         expect(volumes(reversed)).toEqual([1083000000n, 1083000000n])
     })
 
@@ -362,7 +369,7 @@ describe('the market shapes of the exchanges', () => {
     test('one rate market is a leg of two routes and an asset\'s own market, and is requested once', async () => {
         const klines = {...okx, 'USDT-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]}
         const {requested} = stubOkx(['BTC-USDT', 'EURC-USDC', 'USDC-USDT', 'USDT-USD'], klines)
-        const matrix = await getPriceData(['BTC', 'EURC', 'USDT'], {sources: ['okx']})
+        const matrix = await getPriceData(['BTC', 'EURC', 'USDT'], {sources: ['okx'], conversionSteps: 2})
         expect(requested).toEqual(['USDT-USD', 'USDC-USDT', 'BTC-USDT', 'EURC-USDC'])
         //BTC: 2 BTC for 200,000 USDT at 0.95 is 190,000 dollars; then 1 BTC for 100,000 USDT is 95,000 dollars.
         //EURC: 120 USDC at 0.95 USDT at 0.95 dollars is 108.3 dollars for 100 EURC, in both minutes.
@@ -381,7 +388,7 @@ describe('the market shapes of the exchanges', () => {
             'USDC-USD': [okxKline(start, '500', '475', true), okxKline(start + 60, '500', '475', true)]
         }
         const {requested} = stubOkx(['BTC-USDT', 'USDT-USDC', 'USDC-USD'], klines)
-        const matrix = await getPriceData(['BTC'], {sources: ['okx']})
+        const matrix = await getPriceData(['BTC'], {sources: ['okx'], conversionSteps: 2})
         expect(requested).toEqual(['USDT-USDC', 'USDC-USD', 'BTC-USDT'])
         //2 BTC for 200,000 USDT is 228,000 dollars; 1 BTC for 100,000 USDT is 114,000 dollars
         expect(figures(matrix)).toEqual([[[[2280000000000n, 20000000n]]], [[[1140000000000n, 10000000n]]]])
@@ -426,7 +433,7 @@ describe('the most recent rate', () => {
         expect(windows).toEqual([{symbol: 'USDTUSD', from: start - 900, count: 17}, {symbol: 'BTCUSDT', from: start, count: 2}])
         //both markets of a rate in two steps
         const okxRequests = stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
-        const matrix = await getPriceData(['EURC'], {sources: ['okx']})
+        const matrix = await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
         expect(okxRequests.windows).toEqual([
             {symbol: 'USDC-USDT', from: start - 900, count: 17},
             {symbol: 'USDT-USD', from: start - 900, count: 17},
@@ -538,7 +545,7 @@ describe('the log line of the dollar conversion', () => {
     })
     test('a rate in two steps names both markets', async () => {
         stubOkx(['EURC-USDC', 'USDC-USDT', 'USDT-USD'])
-        await getPriceData(['EURC'], {sources: ['okx']})
+        await getPriceData(['EURC'], {sources: ['okx'], conversionSteps: 2})
         expect(line('info', start).rates).toEqual({okx: {USDC: '0.9500000 (USDC-USDT, USDT-USD)'}})
     })
     test('no rate market and no trade are information', async () => {
