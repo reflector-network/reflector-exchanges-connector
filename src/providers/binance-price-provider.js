@@ -34,6 +34,23 @@ class BinancePriceProvider extends PriceProviderBase {
             .map(market => market.symbol)
     }
 
+    async __isMarketTradable(symbol, timeout) {
+        const url = `${baseApiUrl}/exchangeInfo?symbol=${encodeURIComponent(symbol)}&showPermissionSets=false`
+        let response
+        try {
+            response = await this.__makeRequest(url, {timeout})
+        } catch (e) {
+            if (e?.status === 400)
+                return false //the exchange does not have this market
+            throw e
+        }
+        //the answer is an object with a `symbols` list; a bare list is not it, and cannot be read: no answer
+        if (Array.isArray(response.data))
+            throw new Error('binance: unexpected exchangeInfo payload')
+        const entry = this.__requireList(response.data?.symbols ?? response.data).find(market => market.symbol === symbol)
+        return entry?.status === 'TRADING'
+    }
+
     async __getTradeData(market, timestamp, timeframe, count, timeout) {
         const klinesUrl = `${baseApiUrl}/klines?symbol=${market.symbol}&interval=${timeframe}m&startTime=${timestamp * 1000}&limit=${count}`
         const response = await this.__makeRequest(klinesUrl, {timeout})

@@ -33,6 +33,20 @@ class BitgetPriceProvider extends PriceProviderBase {
             .map(market => market.symbol)
     }
 
+    async __isMarketTradable(symbol, timeout) {
+        const url = `${baseApiUrl}/public/symbols?symbol=${encodeURIComponent(symbol)}`
+        let response
+        try {
+            response = await this.__makeRequest(url, {timeout})
+        } catch (e) {
+            if (e?.status === 400)
+                return false //the exchange does not have this market
+            throw e
+        }
+        const entry = this.__requireList(response.data).find(market => market.symbol === symbol)
+        return entry?.status === 'online'
+    }
+
     async __getTradeData(market, timestamp, timeframe, count, timeout) {
         const granularity = timeframe === 60 ? '1h' : `${timeframe}min`
         //endTime is inclusive, and with a limit the answer is the last `limit` candles up to it

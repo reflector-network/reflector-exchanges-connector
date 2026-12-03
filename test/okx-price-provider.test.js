@@ -20,4 +20,9 @@ describe('OkxPriceProvider', () => {
     it('get price for invalid pair', async () => {
         await getPriceTest(provider, pairs.invalidPair, 5, true)
     })
+
+    it('market status', async () => {
+        expect(await provider.isMarketTradable('USDT-USD', 5000)).toBe(true)
+        expect(await provider.isMarketTradable('ZZZQQQ-USD', 5000)).toBe(false)
+    })
 })

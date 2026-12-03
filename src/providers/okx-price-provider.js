@@ -32,6 +32,15 @@ class OkxPriceProvider extends PriceProviderBase {
             .map(market => market.instId)
     }
 
+    async __isMarketTradable(symbol, timeout) {
+        const url = `${baseApiUrl}/public/instruments?instType=SPOT&instId=${encodeURIComponent(symbol)}`
+        const response = await this.__makeRequest(url, {timeout})
+        if (response.data?.code === '51001')
+            return false //the exchange does not have this market
+        const entry = this.__requireList(response.data).find(market => market.instId === symbol)
+        return entry?.state.toUpperCase() === 'LIVE'
+    }
+
     async __getTradeData(market, timestamp, timeframe, count, timeout) {
         const timestampInMs = timestamp * 1000
         const timeframeInMs = timeframe * 60000

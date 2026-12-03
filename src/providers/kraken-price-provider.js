@@ -37,6 +37,16 @@ class KrakenPriceProvider extends PriceProviderBase {
             .map(market => markets[market].altname)
     }
 
+    async __isMarketTradable(symbol, timeout) {
+        const url = `${baseApiUrl}/public/AssetPairs?pair=${encodeURIComponent(symbol)}`
+        const response = await this.__makeRequest(url, {timeout})
+        if (Array.isArray(response.data?.error) && response.data.error.includes('EQuery:Unknown asset pair'))
+            return false //the exchange does not have this market
+        const result = this.__requireResult(response.data)
+        const entry = Object.values(result).find(market => market?.altname === symbol)
+        return entry?.status?.toUpperCase() === 'ONLINE'
+    }
+
     async __getTradeData(market, timestamp, timeframe, count, timeout) {
         const timeframeSeconds = timeframe * 60
         const to = timestamp + timeframeSeconds * count

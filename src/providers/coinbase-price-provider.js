@@ -33,6 +33,25 @@ class CoinbasePriceProvider extends PriceProviderBase {
             .map(market => market.id)
     }
 
+    async __isMarketTradable(symbol, timeout) {
+        const url = `${baseApiUrl}/products/${encodeURIComponent(symbol)}`
+        let response
+        try {
+            response = await this.__makeRequest(url, {timeout})
+        } catch (e) {
+            if (e?.status === 404)
+                return false //the exchange does not have this market
+            throw e
+        }
+        const product = response.data
+        if (product && !Array.isArray(product) && product.message !== undefined)
+            throw new Error(`coinbase: ${product.message}`)
+        //a product without its id and status cannot be read: no answer
+        if (!product || typeof product !== 'object' || Array.isArray(product) || typeof product.id !== 'string' || typeof product.status !== 'string')
+            throw new Error('coinbase: unexpected product payload')
+        return product.id === symbol && product.status.toUpperCase() === 'ONLINE'
+    }
+
     async __getTradeData(market, timestamp, timeframe, count, timeout) {
         const timeframeSeconds = timeframe * 60
         const end = timestamp + ((count - 1) * timeframeSeconds) //end is inclusive, so we need to subtract 1

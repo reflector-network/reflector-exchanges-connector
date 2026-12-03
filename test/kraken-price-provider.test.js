@@ -20,4 +20,9 @@ describe('KrakenPriceProvider', () => {
     it('get price for invalid pair', async () => {
         await getPriceTest(provider, pairs.invalidPair, 5, true)
     })
+
+    it('market status', async () => {
+        expect(await provider.isMarketTradable('USDTUSD', 5000)).toBe(true)
+        expect(await provider.isMarketTradable('ZZZQQQUSD', 5000)).toBe(false)
+    })
 })

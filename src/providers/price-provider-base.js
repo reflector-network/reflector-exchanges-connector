@@ -320,6 +320,32 @@ class PriceProviderBase {
     }
 
     /**
+     * Asks the exchange whether one market is tradable now. Nothing is remembered: the provider's market list stays as it is.
+     * @param {string} symbol - the exchange's own symbol of the market
+     * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
+     * @returns {Promise<boolean>} true when tradable; false when not tradable or the exchange does not have the market;
+     * rejects when there was no answer
+     */
+    isMarketTradable(symbol, timeout = 3000) {
+        return this.__isMarketTradable(symbol, timeout)
+    }
+
+    /**
+     * The default reads the whole market list, for an exchange that cannot be asked about one market. It assigns nothing.
+     * An empty list, or one that is not a list, is no answer: the fetch treats an empty list as not loaded too.
+     * @param {string} symbol - the exchange's own symbol of the market
+     * @param {number} timeout - request timeout in milliseconds
+     * @returns {Promise<boolean>}
+     * @protected
+     */
+    async __isMarketTradable(symbol, timeout) {
+        const markets = await this.__loadMarkets(timeout)
+        if (!Array.isArray(markets) || markets.length === 0)
+            throw new Error(`${this.name}: no market list`)
+        return markets.includes(symbol)
+    }
+
+    /**
      * @param {Pair} pair - pair to get trades data for
      * @param {number} timestamp - timestamp in seconds
      * @param {number} timeframe - timeframe in minutes
