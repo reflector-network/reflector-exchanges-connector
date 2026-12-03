@@ -432,7 +432,7 @@ class PriceProviderBase {
      * when the pair's other asset is itself a quote currency (USDT, USDC), as `USD` only, so a dollar stablecoin is
      * priced against dollars and never against another stablecoin. For each quote currency a direct market is
      * preferred over an inverted one. The result is cached until the market list reloads; the list reloads in the same
-     * 6-hour window on every node, so every node resolves the same markets.
+     * one-hour window on every node, so every node resolves the same markets.
      * @param {Pair} pair - pair to resolve
      * @returns {Market[]}
      */

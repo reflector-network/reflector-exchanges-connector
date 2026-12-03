@@ -28,7 +28,7 @@ The whole fetch has a 45 s limit (`options.deadline`, in milliseconds). When it 
 
 The amounts of a market priced in USDT or USDC are dollars after the conversion (see "Dollar conversion"), so a figure looks the same whether it was converted or not.
 
-Market lists refresh in 6-hour wall-clock windows so all nodes reload after the same boundary and select the same markets for a pair.
+Market lists refresh in one-hour wall-clock windows so all nodes reload after the same boundary and select the same markets for a pair.
 
 ## Market selection
 

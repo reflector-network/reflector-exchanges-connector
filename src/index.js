@@ -159,7 +159,7 @@ function getSupportedProviders(sources) {
 
 const maxAttempts = 3
 const retryDelay = 200
-const marketsWindow = 6 * 60 * 60 * 1000
+const marketsWindow = 60 * 60 * 1000
 
 //start of each provider's latest batch, reserved in advance, so batches stay apart across calls too
 const batchStarts = new Map()
@@ -320,7 +320,7 @@ async function waitForBatchSlot(provider, batchDelay) {
 }
 
 /**
- * Reloads the market list when the provider has none or its list was loaded in an earlier 6-hour wall-clock window, so
+ * Reloads the market list when the provider has none or its list was loaded in an earlier one-hour wall-clock window, so
  * every node refreshes in the first tick after the same boundary and picks the same symbols.
  * @param {PriceProviderBase} provider - provider whose markets may be stale
  * @param {number} timeout - request timeout in milliseconds

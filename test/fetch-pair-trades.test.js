@@ -270,18 +270,20 @@ describe('getPriceData deadline', () => {
     })
 })
 
-describe('market refresh is aligned to 6-hour windows', () => {
-    const window = 6 * 60 * 60 * 1000
+describe('market refresh is aligned to one-hour windows', () => {
+    const hour = 60 * 60 * 1000
+    afterEach(() => jest.useRealTimers())
 
-    test('does not reload inside the current window, reloads after a boundary', async () => {
-        const now = Date.now()
-        const currentWindow = Math.floor(now / window) * window
+    test('does not reload inside the current hour, reloads after the hour turns', async () => {
+        const now = Date.UTC(2026, 0, 1, 13, 30) //13:00 starts an hour but not a 6-hour window
+        jest.useFakeTimers({now})
+        const currentHour = Math.floor(now / hour) * hour
         const fresh = stubProvider('a', () => [])
-        fresh.marketsLoadedAt = currentWindow + 1
+        fresh.marketsLoadedAt = currentHour + 1
         await ensureMarketLoaded(fresh, 100)
         expect(fresh.loadMarkets).not.toHaveBeenCalled()
         const stale = stubProvider('b', () => [])
-        stale.marketsLoadedAt = currentWindow - 1
+        stale.marketsLoadedAt = currentHour - 1
         await ensureMarketLoaded(stale, 100)
         expect(stale.loadMarkets).toHaveBeenCalledTimes(1)
         const empty = stubProvider('c', () => [])
