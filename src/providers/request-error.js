@@ -1,6 +1,16 @@
 //no route left: the gateways are configured and none of them is usable, so the request is refused before any transport call
 const noRouteCode = 'ERR_NO_GATEWAY'
 
+//the peer's TLS certificate was refused. On a gateway route the only TLS connection is the one to the gateway
+const certificateCodes = new Set([
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'CERT_HAS_EXPIRED',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    'ERR_TLS_CERT_ALTNAME_INVALID'
+])
+
 //axios codes that describe a deterministic client-side failure; everything else at the transport level may succeed on retry
 const deterministicCodes = new Set([
     noRouteCode,
@@ -11,12 +21,7 @@ const deterministicCodes = new Set([
     'ERR_BAD_OPTION',
     'ERR_BAD_OPTION_VALUE',
     'ERR_NOT_SUPPORT',
-    'DEPTH_ZERO_SELF_SIGNED_CERT',
-    'SELF_SIGNED_CERT_IN_CHAIN',
-    'CERT_HAS_EXPIRED',
-    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
-    'ERR_TLS_CERT_ALTNAME_INVALID'
+    ...certificateCodes
 ])
 
 /**
@@ -51,6 +56,14 @@ class RequestError extends Error {
      * @param {string} [code] - axios or node error code
      * @returns {boolean}
      */
+    /**
+     * @param {string} [code] - axios or node error code
+     * @returns {boolean} true when the peer's TLS certificate was refused
+     */
+    static isCertificateError(code) {
+        return certificateCodes.has(code)
+    }
+
     static isRetryable(status, code) {
         if (status) {
             if (status < 200 || status >= 300)

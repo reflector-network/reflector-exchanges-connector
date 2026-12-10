@@ -552,9 +552,13 @@ class PriceProviderBase {
                 return await PriceProviderBase.sendRequest(url, options, gatewayUrl)
             } catch (error) {
                 lastError = error
-                //both urls are parsed before the walk starts, so ERR_INVALID_URL here can only come from composing the
-                //gateway url: that is a broken route, not an upstream verdict, so keep walking instead of breaking
-                const routeBroken = gatewayUrl !== undefined && error.code === 'ERR_INVALID_URL'
+                //a failure that is about this gateway and says nothing about the upstream is a broken route: the
+                //walk goes on instead of ending. ERR_INVALID_URL can only come from composing the gateway url, both
+                //urls being parsed before the walk starts. A 407 is the gateway refusing the key: a gateway turns an
+                //upstream 407 into 502. A certificate failure is about the gateway, the only TLS peer on this route.
+                //Neither is retryable, so the caller's attempts do not walk the gateways again
+                const routeBroken = gatewayUrl !== undefined
+                    && (error.code === 'ERR_INVALID_URL' || error.status === 407 || RequestError.isCertificateError(error.code))
                 if (!routeBroken && !error.retryable)
                     break
             }
