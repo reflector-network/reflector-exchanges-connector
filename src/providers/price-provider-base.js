@@ -4,11 +4,15 @@ const http = require('http')
 const {default: axios} = require('axios')
 const TradeData = require('../models/trade-data')
 const RequestError = require('./request-error')
+const {signRequest, verifyAnswer, parseBody} = require('./gateway-signature')
 
 //egress limits shared by every request: a total deadline, a body cap, no redirects
 const maxDeadline = 10000
 const maxBodyBytes = 5 * 1024 * 1024
 const defaultAgentOptions = {keepAlive: true, maxSockets: 50, noDelay: true}
+
+//the one asset name with a meaning of its own: each provider says what stands for it (`quoteCurrencies`)
+const dollar = 'USD'
 
 //only a 2xx is a success; used for both the client defaults and the per-request options so a provider cannot loosen it
 const acceptedStatus = status => status >= 200 && status < 300
@@ -76,6 +80,26 @@ function isUsableGateway(gatewayUrl) {
     return gatewayRejectionReason(gatewayUrl) === null
 }
 
+/**
+ * @param {any} signing - what the caller passed as the signing list
+ * @returns {{key: string, urls: Set<string>}|null} the list as it is kept, or null when the value is not a signing
+ * list, so no gateway gets signed requests
+ */
+function readSigningList(signing) {
+    if (!signing || typeof signing !== 'object' || typeof signing.key !== 'string' || signing.key === ''
+        || !Array.isArray(signing.urls))
+        return null
+    return {key: signing.key, urls: new Set(signing.urls)}
+}
+
+/**
+ * @typedef {Object} Market
+ * @property {string} symbol - exchange symbol
+ * @property {boolean} inversed - true when the symbol lists the pair's assets in reverse order
+ * @property {string} [quote] - the dollar currency the market is priced in (USDT, USDC or USD); set only when the
+ * pair's base asset is USD
+ */
+
 class PriceProviderBase {
     constructor(apiKey, secret) {
         if (this.constructor === PriceProviderBase)
@@ -83,7 +107,7 @@ class PriceProviderBase {
         this.apiKey = apiKey
         this.secret = secret
         this.markets = []
-        this.cachedSymbols = {}
+        this.cachedMarkets = {}
     }
 
     /**
@@ -97,12 +121,21 @@ class PriceProviderBase {
      * @param {string} validationKey - value of the x-gateway-validation header
      * @param {boolean} [useCurrentProvider] - route through the local host as well, as one explicitly chosen route;
      * this is the only thing that puts the direct route in the list
+     * @param {{key: string, urls: string[]}} [signing] - the gateways that get signed requests, named as in
+     * `gatewayConnectionSting`, and the key their requests are signed with. That key is never sent: a request through
+     * one of these gateways carries a signature in place of `x-gateway-validation`, and its answer is used only when
+     * the gateway signed it with the same key; needs gateways 1.1.0 or later. Every other gateway gets `validationKey`
+     * as before. Any other value, `true` included, means no gateway gets signed requests
+     * @returns {boolean} whether it took a signing list, so a caller can tell a connector that signs from an older one,
+     * which ignores the argument and returns nothing
      */
-    static setGateway(gatewayConnectionSting, validationKey, useCurrentProvider) {
+    static setGateway(gatewayConnectionSting, validationKey, useCurrentProvider, signing) {
+        PriceProviderBase.signing = readSigningList(signing)
+        const tookSigningList = PriceProviderBase.signing !== null
         if (!gatewayConnectionSting) {
             PriceProviderBase.gatewayUrls = null
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
 
         if (!Array.isArray(gatewayConnectionSting))
@@ -116,7 +149,7 @@ class PriceProviderBase {
         if (configured.length === 0) {
             PriceProviderBase.gatewayUrls = null
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
         //an unusable entry would throw out of every log line and break the route walk, so drop it here and never name it
         const proxies = configured.filter(isUsableGateway)
@@ -127,7 +160,7 @@ class PriceProviderBase {
             console.error({msg: 'Every configured gateway is unusable; requests will fail instead of going direct', configured: configured.length, reasons})
             PriceProviderBase.gatewayUrls = []
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
 
         if (proxies.length !== configured.length)
@@ -140,7 +173,15 @@ class PriceProviderBase {
 
         PriceProviderBase.gatewayUrls = proxies
         PriceProviderBase.validationKey = validationKey
+        return tookSigningList
     }
+
+    /**
+     * The gateways that get signed requests and the key they are signed with, as `setGateway` took them; null when no
+     * gateway does.
+     * @type {{key: string, urls: Set<string>}|null}
+     */
+    static signing = null
 
     static getGatewayUrl(url) {
         const gateways = PriceProviderBase.gatewayUrls
@@ -217,9 +258,33 @@ class PriceProviderBase {
         const deadline = Math.min(requested > 0 ? requested : maxDeadline, maxDeadline)
         let headers = options?.headers
         let requestUrl = url
+        let signingKey = null
+        let signed = null
         if (gatewayUrl) {
             requestUrl = `${gatewayUrl}/gateway?url=${encodeURIComponent(url)}`
-            headers = {...headers, 'x-gateway-validation': PriceProviderBase.validationKey}
+            //the list is read once per request, so the answer is verified with the key this request is signed with,
+            //also when setGateway replaces the list while the request runs
+            const signing = PriceProviderBase.signing
+            if (signing?.urls.has(gatewayUrl)) {
+                let target
+                try {
+                    //what is signed is the path the client writes on the request line: the parsed form, in which the
+                    //url parser has re-encoded some characters, without the base path a proxy in front of the gateway
+                    //strips
+                    const sent = new URL(requestUrl)
+                    const basePath = new URL(gatewayUrl).pathname.replace(/\/+$/, '')
+                    target = sent.pathname.slice(basePath.length) + sent.search
+                } catch (e) {
+                    //the failure an unsigned request over this gateway gets from the client, without the url
+                    console.warn({msg: 'Request failed', host: targetHost, route: routeHost(gatewayUrl), status: null, code: 'ERR_INVALID_URL', durationMs: 0})
+                    throw new RequestError(targetHost, {code: 'ERR_INVALID_URL'})
+                }
+                signingKey = signing.key
+                signed = signRequest(signingKey, options?.method || 'GET', target)
+                headers = {...headers, ...signed}
+            } else {
+                headers = {...headers, 'x-gateway-validation': PriceProviderBase.validationKey}
+            }
         }
         const requestOptions = {
             ...options,
@@ -232,9 +297,17 @@ class PriceProviderBase {
             maxBodyLength: maxBodyBytes,
             validateStatus: acceptedStatus
         }
+        if (signed) {
+            //the answer is verified before its status counts, so every status is let through and the body is read as
+            //the bytes the signature was made over
+            requestOptions.responseType = 'arraybuffer'
+            requestOptions.validateStatus = () => true
+        }
         const start = Date.now()
         try {
             const response = await client.request(requestOptions)
+            if (signed)
+                PriceProviderBase.__acceptSignedAnswer(response, signingKey, signed['x-gateway-signature'])
             const durationMs = Date.now() - start
             if (durationMs > 1000)
                 console.debug({msg: 'Slow request', host: targetHost, route: routeHost(gatewayUrl), durationMs})
@@ -244,6 +317,25 @@ class PriceProviderBase {
             console.warn({msg: 'Request failed', host: targetHost, route: routeHost(gatewayUrl), status: error.status, code: error.code, durationMs: Date.now() - start})
             throw error
         }
+    }
+
+    /**
+     * Turns a gateway's answer to a signed request into what an unsigned request would have produced: the parsed body
+     * for a 2xx, the usual failure for any other status. An answer without a valid signature is neither.
+     * @param {any} response - axios response with the body as bytes
+     * @param {string} key - the key the request was signed with
+     * @param {string} requestSignature - the signature the request was sent with
+     * @throws {Error} with `code` or `response`, which sendRequest turns into a RequestError
+     * @private
+     */
+    static __acceptSignedAnswer(response, key, requestSignature) {
+        const body = Buffer.from(response.data)
+        const answerSignature = response.headers['x-gateway-signature']
+        if (!verifyAnswer(key, requestSignature, response.status, body, answerSignature))
+            throw Object.assign(new Error('Gateway answer is not signed'), {code: RequestError.unsignedCode})
+        if (!acceptedStatus(response.status))
+            throw Object.assign(new Error(`Request failed with status code ${response.status}`), {response})
+        response.data = parseBody(body)
     }
 
     /**
@@ -267,10 +359,25 @@ class PriceProviderBase {
      */
     marketsLoadedAt = 0
     /**
-     * @type {{}}
+     * Markets resolved per pair name; cleared whenever the market list is reloaded.
+     * @type {Object<string, Market[]>}
      * @protected
      */
-    cachedSymbols
+    cachedMarkets
+
+    /**
+     * What stands for the dollar on this exchange, most liquid first: a pair's `USD` is tried as each of them in turn.
+     * @type {string[]}
+     * @readonly
+     */
+    quoteCurrencies = []
+
+    /**
+     * The exchange's own ticker for an asset, by asset name; an asset without an entry trades under its own name.
+     * @type {Object<string, string>}
+     * @readonly
+     */
+    tickers = {}
 
     /**
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
@@ -278,7 +385,7 @@ class PriceProviderBase {
      */
     async loadMarkets(timeout = 3000) {
         const markets = await this.__loadMarkets(timeout)
-        this.cachedSymbols = {} //clear cache
+        this.cachedMarkets = {} //clear cache
         this.marketsLoadedAt = Date.now() //set timestamp
         this.markets = markets //set markets
     }
@@ -294,15 +401,42 @@ class PriceProviderBase {
     }
 
     /**
-     *
+     * Asks the exchange whether one market is tradable now. Nothing is remembered: the provider's market list stays as it is.
+     * @param {string} symbol - the exchange's own symbol of the market
+     * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
+     * @returns {Promise<boolean>} true when tradable; false when not tradable or the exchange does not have the market;
+     * rejects when there was no answer
+     */
+    isMarketTradable(symbol, timeout = 3000) {
+        return this.__isMarketTradable(symbol, timeout)
+    }
+
+    /**
+     * The default reads the whole market list, for an exchange that cannot be asked about one market. It assigns nothing.
+     * An empty list, or one that is not a list, is no answer: the fetch treats an empty list as not loaded too.
+     * @param {string} symbol - the exchange's own symbol of the market
+     * @param {number} timeout - request timeout in milliseconds
+     * @returns {Promise<boolean>}
+     * @protected
+     */
+    async __isMarketTradable(symbol, timeout) {
+        const markets = await this.__loadMarkets(timeout)
+        if (!Array.isArray(markets) || markets.length === 0)
+            throw new Error(`${this.name}: no market list`)
+        return markets.includes(symbol)
+    }
+
+    /**
      * @param {Pair} pair - pair to get trades data for
      * @param {number} timestamp - timestamp in seconds
      * @param {number} timeframe - timeframe in minutes
      * @param {number} count - number of candles to get
      * @param {number} [timeout] - request timeout in milliseconds. Default is 3000ms
+     * @param {Market|null} [market] - market to read, one of `getMarkets(pair)`; null when the exchange has none for the
+     * pair; when omitted, the pair's first market
      * @returns {Promise<TradeData[]|null>} Returns TradeData array in ascending order or null if no data
      */
-    getTradesData(pair, timestamp, timeframe, count, timeout = 3000) {
+    getTradesData(pair, timestamp, timeframe, count, timeout = 3000, market) {
         if (count < 1)
             throw new Error('Count should be greater than 0')
         if (pair.base.name === pair.quote.name)
@@ -314,10 +448,11 @@ class PriceProviderBase {
                 source: this.name,
                 completed: true
             }))
-        const symbolInfo = this.getSymbolInfo(pair)
-        if (!symbolInfo)
+        if (market === undefined)
+            market = this.getSymbolInfo(pair)
+        if (!market)
             return this.__processKlines([], timestamp, false, timeframe, count)
-        return this.__getTradeData(pair, timestamp, timeframe, count, timeout)
+        return this.__getTradeData(market, timestamp, timeframe, count, timeout)
     }
 
     /**
@@ -386,7 +521,7 @@ class PriceProviderBase {
     }
 
     /**
-     * @param {Pair} pair - pair to get trades data for
+     * @param {Market} market - market to read
      * @param {number} timestamp - timestamp in seconds
      * @param {number} timeframe - timeframe in minutes
      * @param {number} count - number of candles to get
@@ -394,41 +529,75 @@ class PriceProviderBase {
      * @abstract
      * @protected
      */
-    __getTradeData(pair, timestamp, timeframe, count, timeout) { //eslint-disable-line no-unused-vars
+    __getTradeData(market, timestamp, timeframe, count, timeout) { //eslint-disable-line no-unused-vars
         throw new Error('Not implemented')
     }
 
     /**
-     * @param {Pair} pair - pair to get symbol info for
-     * @returns {{symbol: string, inversed: boolean} | null}
+     * Markets the exchange has for a pair, at most one per quote currency, in `quoteCurrencies` order. An asset is
+     * looked up under one name only: its own, or the exchange's ticker for it. `USD` is tried as each quote currency;
+     * when the pair's other asset is itself a quote currency (USDT, USDC), as `USD` only, so a dollar stablecoin is
+     * priced against dollars and never against another stablecoin. For each quote currency a direct market is
+     * preferred over an inverted one. The result is cached until the market list reloads; the list reloads in the same
+     * one-hour window on every node, so every node resolves the same markets.
+     * @param {Pair} pair - pair to resolve
+     * @returns {Market[]}
      */
-    getSymbolInfo(pair) {
-        if (this.cachedSymbols[pair.name] !== undefined)
-            return this.cachedSymbols[pair.name]
-
-        return this.cachedSymbols[pair.name] = this.__getSymbol(pair.base, pair.quote) || this.__getSymbol(pair.quote, pair.base, true)
-    }
-
-    /**
-     * @param {Asset} base - base asset
-     * @param {Asset} quote - quote asset
-     * @param {boolean} [inversed] - is pair inversed
-     * @returns {string|null}
-     */
-    __getSymbol(base, quote, inversed = false) {
-        for (const alias of base.alias) { //TODO: optimize this function
-            for (const quoteAlias of quote.alias) {
-                const symbol = this.__formatSymbol(alias, quoteAlias)
-                if (this.markets.includes(symbol))
-                    return {symbol, inversed}
+    getMarkets(pair) {
+        const cached = this.cachedMarkets[pair.name]
+        if (cached !== undefined)
+            return cached
+        const base = pair.base.name
+        const asset = pair.quote.name
+        const markets = []
+        const priced = base === dollar
+        if (base !== asset) {
+            for (const baseName of this.__marketNames(base, asset)) {
+                for (const assetName of this.__marketNames(asset, base)) {
+                    const direct = this.__formatSymbol(baseName, assetName)
+                    const inverted = this.__formatSymbol(assetName, baseName)
+                    let market = null
+                    if (this.markets.includes(direct))
+                        market = {symbol: direct, inversed: false}
+                    else if (this.markets.includes(inverted))
+                        market = {symbol: inverted, inversed: true}
+                    if (!market)
+                        continue
+                    if (priced)
+                        market.quote = baseName
+                    markets.push(market)
+                }
             }
         }
-        return null
+        return this.cachedMarkets[pair.name] = markets
     }
 
     /**
-     * @param {string} base - base asset symbol alias
-     * @param {string} quote - quote asset symbol alias
+     * @param {Pair} pair - pair to get symbol info for
+     * @returns {Market|null} the pair's first market
+     */
+    getSymbolInfo(pair) {
+        return this.getMarkets(pair)[0] ?? null
+    }
+
+    /**
+     * Names are compared exactly as passed, so `usdt` is not `USDT` here, and nothing is normalised. Some providers
+     * fold case when they build a symbol, so there a differently cased name still reaches the asset's markets while
+     * the rules that go by name do not recognise it: callers pass names in their usual spelling.
+     * @param {string} name - one asset of a pair
+     * @param {string} other - the pair's other asset
+     * @returns {string[]} the names the asset is tried under on this exchange
+     * @private
+     */
+    __marketNames(name, other) {
+        if (name !== dollar) //own entries only: a name such as `constructor` must not resolve to an inherited member
+            return [Object.hasOwn(this.tickers, name) ? this.tickers[name] : name]
+        return this.quoteCurrencies.includes(other) ? [dollar] : this.quoteCurrencies
+    }
+
+    /**
+     * @param {string} base - name of the market's base side
+     * @param {string} quote - name of the market's quote side
      * @returns {string}
      * @protected
      */
@@ -464,9 +633,15 @@ class PriceProviderBase {
                 return await PriceProviderBase.sendRequest(url, options, gatewayUrl)
             } catch (error) {
                 lastError = error
-                //both urls are parsed before the walk starts, so ERR_INVALID_URL here can only come from composing the
-                //gateway url: that is a broken route, not an upstream verdict, so keep walking instead of breaking
-                const routeBroken = gatewayUrl !== undefined && error.code === 'ERR_INVALID_URL'
+                //a failure that is about this gateway and says nothing about the upstream is a broken route: the
+                //walk goes on instead of ending. ERR_INVALID_URL can only come from composing the gateway url, both
+                //urls being parsed before the walk starts. A 407 is the gateway refusing the key: a gateway turns an
+                //upstream 407 into 502. A certificate failure is about the gateway, the only TLS peer on this route.
+                //An answer to a signed request without a valid signature may not be the gateway's at all.
+                //None of these is retryable, so the caller's attempts do not walk the gateways again
+                const routeBroken = gatewayUrl !== undefined
+                    && (error.code === 'ERR_INVALID_URL' || error.code === RequestError.unsignedCode
+                        || error.status === 407 || RequestError.isCertificateError(error.code))
                 if (!routeBroken && !error.retryable)
                     break
             }

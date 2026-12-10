@@ -1,9 +1,22 @@
 //no route left: the gateways are configured and none of them is usable, so the request is refused before any transport call
 const noRouteCode = 'ERR_NO_GATEWAY'
+//a gateway's answer to a signed request came without a valid signature: it cannot be told from one made up on the way
+const unsignedCode = 'ERR_GATEWAY_SIGNATURE'
+
+//the peer's TLS certificate was refused. On a gateway route the only TLS connection is the one to the gateway
+const certificateCodes = new Set([
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'CERT_HAS_EXPIRED',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    'ERR_TLS_CERT_ALTNAME_INVALID'
+])
 
 //axios codes that describe a deterministic client-side failure; everything else at the transport level may succeed on retry
 const deterministicCodes = new Set([
     noRouteCode,
+    unsignedCode,
     'ERR_BAD_RESPONSE',
     'ERR_BAD_REQUEST',
     'ERR_FR_TOO_MANY_REDIRECTS',
@@ -11,12 +24,7 @@ const deterministicCodes = new Set([
     'ERR_BAD_OPTION',
     'ERR_BAD_OPTION_VALUE',
     'ERR_NOT_SUPPORT',
-    'DEPTH_ZERO_SELF_SIGNED_CERT',
-    'SELF_SIGNED_CERT_IN_CHAIN',
-    'CERT_HAS_EXPIRED',
-    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
-    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
-    'ERR_TLS_CERT_ALTNAME_INVALID'
+    ...certificateCodes
 ])
 
 /**
@@ -31,6 +39,13 @@ class RequestError extends Error {
     static noRouteCode = noRouteCode
 
     /**
+     * Code carried by a failure raised because a gateway's answer to a signed request had no valid signature. It makes
+     * the route a broken one. It is deterministic, so the caller's attempts do not walk every gateway again.
+     * @type {string}
+     */
+    static unsignedCode = unsignedCode
+
+    /**
      * @param {string} host - upstream host
      * @param {{status: number, code: string}} details - what axios reported
      */
@@ -41,6 +56,14 @@ class RequestError extends Error {
         this.status = status ?? null
         this.code = code ?? null
         this.retryable = RequestError.isRetryable(this.status, this.code)
+    }
+
+    /**
+     * @param {string} [code] - axios or node error code
+     * @returns {boolean} true when the peer's TLS certificate was refused
+     */
+    static isCertificateError(code) {
+        return certificateCodes.has(code)
     }
 
     /**

@@ -2,7 +2,7 @@
 const PriceProviderBase = require('../src/providers/price-provider-base')
 const TradeData = require('../src/models/trade-data')
 const Pair = require('../src/models/pair')
-const {getAsset} = require('../src/assets-cache')
+const Asset = require('../src/models/asset')
 
 class TestProvider extends PriceProviderBase {
     name = 'test'
@@ -60,7 +60,7 @@ describe('numeric validation', () => {
 
 describe('identity pairs', () => {
     test('return distinct completed candles with timestamps', () => {
-        const pair = new Pair(getAsset('BTC'), getAsset('BTC'))
+        const pair = new Pair(new Asset('BTC'), new Asset('BTC'))
         const trades = provider.getTradesData(pair, start, 5, 3)
         expect(trades.map(t => t.ts)).toEqual([start, start + 300, start + 600])
         expect(trades.every(t => t.completed && t.volume === 10000000n && t.quoteVolume === 10000000n)).toBe(true)
