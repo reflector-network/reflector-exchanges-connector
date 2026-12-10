@@ -1,5 +1,7 @@
 //no route left: the gateways are configured and none of them is usable, so the request is refused before any transport call
 const noRouteCode = 'ERR_NO_GATEWAY'
+//a gateway's answer to a signed request came without a valid signature: it cannot be told from one made up on the way
+const unsignedCode = 'ERR_GATEWAY_SIGNATURE'
 
 //the peer's TLS certificate was refused. On a gateway route the only TLS connection is the one to the gateway
 const certificateCodes = new Set([
@@ -14,6 +16,7 @@ const certificateCodes = new Set([
 //axios codes that describe a deterministic client-side failure; everything else at the transport level may succeed on retry
 const deterministicCodes = new Set([
     noRouteCode,
+    unsignedCode,
     'ERR_BAD_RESPONSE',
     'ERR_BAD_REQUEST',
     'ERR_FR_TOO_MANY_REDIRECTS',
@@ -36,6 +39,13 @@ class RequestError extends Error {
     static noRouteCode = noRouteCode
 
     /**
+     * Code carried by a failure raised because a gateway's answer to a signed request had no valid signature. It makes
+     * the route a broken one. It is deterministic, so the caller's attempts do not walk every gateway again.
+     * @type {string}
+     */
+    static unsignedCode = unsignedCode
+
+    /**
      * @param {string} host - upstream host
      * @param {{status: number, code: string}} details - what axios reported
      */
@@ -49,14 +59,6 @@ class RequestError extends Error {
     }
 
     /**
-     * A 2xx status paired with a failure means the body was truncated or unreadable mid-stream, which is transient;
-     * other statuses are deterministic except rate limits and server errors. With no status at all, only a known
-     * deterministic axios or TLS code rules out a retry.
-     * @param {number} [status] - HTTP status
-     * @param {string} [code] - axios or node error code
-     * @returns {boolean}
-     */
-    /**
      * @param {string} [code] - axios or node error code
      * @returns {boolean} true when the peer's TLS certificate was refused
      */
@@ -64,6 +66,14 @@ class RequestError extends Error {
         return certificateCodes.has(code)
     }
 
+    /**
+     * A 2xx status paired with a failure means the body was truncated or unreadable mid-stream, which is transient;
+     * other statuses are deterministic except rate limits and server errors. With no status at all, only a known
+     * deterministic axios or TLS code rules out a retry.
+     * @param {number} [status] - HTTP status
+     * @param {string} [code] - axios or node error code
+     * @returns {boolean}
+     */
     static isRetryable(status, code) {
         if (status) {
             if (status < 200 || status >= 300)

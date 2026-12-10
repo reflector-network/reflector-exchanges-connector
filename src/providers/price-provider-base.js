@@ -4,6 +4,7 @@ const http = require('http')
 const {default: axios} = require('axios')
 const TradeData = require('../models/trade-data')
 const RequestError = require('./request-error')
+const {signRequest, verifyAnswer, parseBody} = require('./gateway-signature')
 
 //egress limits shared by every request: a total deadline, a body cap, no redirects
 const maxDeadline = 10000
@@ -80,6 +81,18 @@ function isUsableGateway(gatewayUrl) {
 }
 
 /**
+ * @param {any} signing - what the caller passed as the signing list
+ * @returns {{key: string, urls: Set<string>}|null} the list as it is kept, or null when the value is not a signing
+ * list, so no gateway gets signed requests
+ */
+function readSigningList(signing) {
+    if (!signing || typeof signing !== 'object' || typeof signing.key !== 'string' || signing.key === ''
+        || !Array.isArray(signing.urls))
+        return null
+    return {key: signing.key, urls: new Set(signing.urls)}
+}
+
+/**
  * @typedef {Object} Market
  * @property {string} symbol - exchange symbol
  * @property {boolean} inversed - true when the symbol lists the pair's assets in reverse order
@@ -108,12 +121,21 @@ class PriceProviderBase {
      * @param {string} validationKey - value of the x-gateway-validation header
      * @param {boolean} [useCurrentProvider] - route through the local host as well, as one explicitly chosen route;
      * this is the only thing that puts the direct route in the list
+     * @param {{key: string, urls: string[]}} [signing] - the gateways that get signed requests, named as in
+     * `gatewayConnectionSting`, and the key their requests are signed with. That key is never sent: a request through
+     * one of these gateways carries a signature in place of `x-gateway-validation`, and its answer is used only when
+     * the gateway signed it with the same key; needs gateways 1.1.0 or later. Every other gateway gets `validationKey`
+     * as before. Any other value, `true` included, means no gateway gets signed requests
+     * @returns {boolean} whether it took a signing list, so a caller can tell a connector that signs from an older one,
+     * which ignores the argument and returns nothing
      */
-    static setGateway(gatewayConnectionSting, validationKey, useCurrentProvider) {
+    static setGateway(gatewayConnectionSting, validationKey, useCurrentProvider, signing) {
+        PriceProviderBase.signing = readSigningList(signing)
+        const tookSigningList = PriceProviderBase.signing !== null
         if (!gatewayConnectionSting) {
             PriceProviderBase.gatewayUrls = null
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
 
         if (!Array.isArray(gatewayConnectionSting))
@@ -127,7 +149,7 @@ class PriceProviderBase {
         if (configured.length === 0) {
             PriceProviderBase.gatewayUrls = null
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
         //an unusable entry would throw out of every log line and break the route walk, so drop it here and never name it
         const proxies = configured.filter(isUsableGateway)
@@ -138,7 +160,7 @@ class PriceProviderBase {
             console.error({msg: 'Every configured gateway is unusable; requests will fail instead of going direct', configured: configured.length, reasons})
             PriceProviderBase.gatewayUrls = []
             PriceProviderBase.validationKey = null
-            return
+            return tookSigningList
         }
 
         if (proxies.length !== configured.length)
@@ -151,7 +173,15 @@ class PriceProviderBase {
 
         PriceProviderBase.gatewayUrls = proxies
         PriceProviderBase.validationKey = validationKey
+        return tookSigningList
     }
+
+    /**
+     * The gateways that get signed requests and the key they are signed with, as `setGateway` took them; null when no
+     * gateway does.
+     * @type {{key: string, urls: Set<string>}|null}
+     */
+    static signing = null
 
     static getGatewayUrl(url) {
         const gateways = PriceProviderBase.gatewayUrls
@@ -228,9 +258,33 @@ class PriceProviderBase {
         const deadline = Math.min(requested > 0 ? requested : maxDeadline, maxDeadline)
         let headers = options?.headers
         let requestUrl = url
+        let signingKey = null
+        let signed = null
         if (gatewayUrl) {
             requestUrl = `${gatewayUrl}/gateway?url=${encodeURIComponent(url)}`
-            headers = {...headers, 'x-gateway-validation': PriceProviderBase.validationKey}
+            //the list is read once per request, so the answer is verified with the key this request is signed with,
+            //also when setGateway replaces the list while the request runs
+            const signing = PriceProviderBase.signing
+            if (signing?.urls.has(gatewayUrl)) {
+                let target
+                try {
+                    //what is signed is the path the client writes on the request line: the parsed form, in which the
+                    //url parser has re-encoded some characters, without the base path a proxy in front of the gateway
+                    //strips
+                    const sent = new URL(requestUrl)
+                    const basePath = new URL(gatewayUrl).pathname.replace(/\/+$/, '')
+                    target = sent.pathname.slice(basePath.length) + sent.search
+                } catch (e) {
+                    //the failure an unsigned request over this gateway gets from the client, without the url
+                    console.warn({msg: 'Request failed', host: targetHost, route: routeHost(gatewayUrl), status: null, code: 'ERR_INVALID_URL', durationMs: 0})
+                    throw new RequestError(targetHost, {code: 'ERR_INVALID_URL'})
+                }
+                signingKey = signing.key
+                signed = signRequest(signingKey, options?.method || 'GET', target)
+                headers = {...headers, ...signed}
+            } else {
+                headers = {...headers, 'x-gateway-validation': PriceProviderBase.validationKey}
+            }
         }
         const requestOptions = {
             ...options,
@@ -243,9 +297,17 @@ class PriceProviderBase {
             maxBodyLength: maxBodyBytes,
             validateStatus: acceptedStatus
         }
+        if (signed) {
+            //the answer is verified before its status counts, so every status is let through and the body is read as
+            //the bytes the signature was made over
+            requestOptions.responseType = 'arraybuffer'
+            requestOptions.validateStatus = () => true
+        }
         const start = Date.now()
         try {
             const response = await client.request(requestOptions)
+            if (signed)
+                PriceProviderBase.__acceptSignedAnswer(response, signingKey, signed['x-gateway-signature'])
             const durationMs = Date.now() - start
             if (durationMs > 1000)
                 console.debug({msg: 'Slow request', host: targetHost, route: routeHost(gatewayUrl), durationMs})
@@ -255,6 +317,25 @@ class PriceProviderBase {
             console.warn({msg: 'Request failed', host: targetHost, route: routeHost(gatewayUrl), status: error.status, code: error.code, durationMs: Date.now() - start})
             throw error
         }
+    }
+
+    /**
+     * Turns a gateway's answer to a signed request into what an unsigned request would have produced: the parsed body
+     * for a 2xx, the usual failure for any other status. An answer without a valid signature is neither.
+     * @param {any} response - axios response with the body as bytes
+     * @param {string} key - the key the request was signed with
+     * @param {string} requestSignature - the signature the request was sent with
+     * @throws {Error} with `code` or `response`, which sendRequest turns into a RequestError
+     * @private
+     */
+    static __acceptSignedAnswer(response, key, requestSignature) {
+        const body = Buffer.from(response.data)
+        const answerSignature = response.headers['x-gateway-signature']
+        if (!verifyAnswer(key, requestSignature, response.status, body, answerSignature))
+            throw Object.assign(new Error('Gateway answer is not signed'), {code: RequestError.unsignedCode})
+        if (!acceptedStatus(response.status))
+            throw Object.assign(new Error(`Request failed with status code ${response.status}`), {response})
+        response.data = parseBody(body)
     }
 
     /**
@@ -556,9 +637,11 @@ class PriceProviderBase {
                 //walk goes on instead of ending. ERR_INVALID_URL can only come from composing the gateway url, both
                 //urls being parsed before the walk starts. A 407 is the gateway refusing the key: a gateway turns an
                 //upstream 407 into 502. A certificate failure is about the gateway, the only TLS peer on this route.
-                //Neither is retryable, so the caller's attempts do not walk the gateways again
+                //An answer to a signed request without a valid signature may not be the gateway's at all.
+                //None of these is retryable, so the caller's attempts do not walk the gateways again
                 const routeBroken = gatewayUrl !== undefined
-                    && (error.code === 'ERR_INVALID_URL' || error.status === 407 || RequestError.isCertificateError(error.code))
+                    && (error.code === 'ERR_INVALID_URL' || error.code === RequestError.unsignedCode
+                        || error.status === 407 || RequestError.isCertificateError(error.code))
                 if (!routeBroken && !error.retryable)
                     break
             }

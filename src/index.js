@@ -663,12 +663,16 @@ class ExchangesPriceProvider {
 
     /**
      * @param {object} gatewayOptions - gateway configuration
-     * @param {string} gatewayValidationKey - key used to validate gateway responses
+     * @param {string} gatewayValidationKey - key sent in the x-gateway-validation header to the gateways that are not on
+     * the signing list
      * @param {boolean} [useCurrentProvider] - reuse the currently configured provider instead of creating a new one
-     * @returns {void}
+     * @param {{key: string, urls: string[]}} [signing] - the gateways that get signed requests, named as in
+     * `gatewayOptions`, and the key their requests are signed with; the key is never sent, and their answers are used
+     * only when signed with it. Needs gateways 1.1.0 or later. Every other gateway gets `gatewayValidationKey` as before
+     * @returns {boolean} whether it took a signing list
      */
-    setGateway(gatewayOptions, gatewayValidationKey, useCurrentProvider = false) {
-        PriceProviderBase.setGateway(gatewayOptions, gatewayValidationKey, useCurrentProvider)
+    setGateway(gatewayOptions, gatewayValidationKey, useCurrentProvider = false, signing = null) {
+        return PriceProviderBase.setGateway(gatewayOptions, gatewayValidationKey, useCurrentProvider, signing)
     }
 }
 
