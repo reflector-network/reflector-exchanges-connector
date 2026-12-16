@@ -223,7 +223,7 @@ describe('getPriceData deadline', () => {
         expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
     })
 
-    test('no batch starts after the deadline', async () => {
+    test('no lane starts a request after the deadline', async () => {
         const bybit = mockProvider('bybit', () => later(400, answer('bybit')))
         mocks = [bybit]
         await fetch(['BTC', 'ETH'], ['bybit'], {batchSize: 1})
@@ -231,8 +231,8 @@ describe('getPriceData deadline', () => {
         expect(bybit.getTradesData).toHaveBeenCalledTimes(1)
     })
 
-    test('a batch whose turn comes after the deadline does not start', async () => {
-        //okx sends no other batch in this file, so its first batch starts at once and its second is due 400 ms later
+    test('a request whose turn on the lane comes after the deadline does not start', async () => {
+        //okx sends no other request in this file, so its first request starts at once and its second is due 400 ms later
         const okx = mockProvider('okx', () => answer('okx'), ['BTC-USDT', 'ETH-USDT'])
         mocks = [okx]
         const matrix = await fetch(['BTC', 'ETH'], ['okx'], {batchSize: 1, batchDelay: 400})

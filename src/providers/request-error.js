@@ -13,6 +13,10 @@ const certificateCodes = new Set([
     'ERR_TLS_CERT_ALTNAME_INVALID'
 ])
 
+//transport codes of a gateway that does not answer: a timeout (the abort signal, axios' timer or the OS), a refused
+//or a reset connection
+const unreachableCodes = new Set(['ERR_CANCELED', 'ECONNABORTED', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET'])
+
 //axios codes that describe a deterministic client-side failure; everything else at the transport level may succeed on retry
 const deterministicCodes = new Set([
     noRouteCode,
@@ -64,6 +68,23 @@ class RequestError extends Error {
      */
     static isCertificateError(code) {
         return certificateCodes.has(code)
+    }
+
+    /**
+     * Whether a failure on a gateway route says the gateway cannot carry requests to this host: it did not answer in
+     * time, the connection was refused or reset, the gateway url is invalid, its answer was not signed, its certificate
+     * was refused, or it answered 407. Any other HTTP status is the exchange's answer passed on and breaks nothing.
+     * @param {RequestError} error - the failure of one request
+     * @returns {boolean}
+     */
+    static breaksRoute(error) {
+        if (error.status === 407)
+            return true
+        if (error.status)
+            return false
+        const code = error.code
+        return unreachableCodes.has(code) || code === 'ERR_INVALID_URL' || code === unsignedCode
+            || RequestError.isCertificateError(code)
     }
 
     /**
