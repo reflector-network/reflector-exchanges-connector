@@ -622,6 +622,18 @@ class PriceProviderBase {
     }
 
     /**
+     * Whether an answer with a 2xx status carries the exchange's rate limit in its body. Such an answer is handled like
+     * an HTTP 429.
+     * @param {any} data - response payload
+     * @returns {boolean}
+     * @protected
+     */
+    //eslint-disable-next-line no-unused-vars
+    __isRateLimited(data) {
+        return false
+    }
+
+    /**
      * Walks the routes for one request. With gateways configured the walk never ends in a direct request: a direct
      * request would show the node's ip to the upstream, so when every gateway route fails the request fails and the
      * tick loses this provider's data. The direct route is walked only when it is a route in its own right - no
@@ -663,7 +675,10 @@ class PriceProviderBase {
             if (index > 0 && broken && gatewayUrl !== undefined && broken.has(`${gatewayUrl}|${host}`))
                 continue
             try {
-                return await PriceProviderBase.sendRequest(url, options, gatewayUrl)
+                const response = await PriceProviderBase.sendRequest(url, options, gatewayUrl)
+                if (this.__isRateLimited(response.data))
+                    throw new RequestError(host, {status: 429})
+                return response
             } catch (error) {
                 lastError = error
                 if (broken && gatewayUrl !== undefined && RequestError.breaksRoute(error))

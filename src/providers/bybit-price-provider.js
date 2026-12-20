@@ -4,6 +4,9 @@ const PriceProviderBase = require('./price-provider-base')
 
 const baseApiUrl = 'https://api.bybit.com/v5'
 
+//the code of Bybit's rate limit; it comes with an HTTP 200
+const rateLimitCode = 10006
+
 class BybitPriceProvider extends PriceProviderBase {
     constructor(apiKey, secret) {
         super(apiKey, secret)
@@ -12,6 +15,10 @@ class BybitPriceProvider extends PriceProviderBase {
     name = 'bybit'
 
     quoteCurrencies = ['USDT', 'USDC', 'USD']
+
+    __isRateLimited(data) {
+        return data?.retCode === rateLimitCode
+    }
 
     /**
      * @param {any} data - response payload; retCode 0 is success
