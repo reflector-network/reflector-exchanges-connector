@@ -16,6 +16,7 @@ const TradeData = require('./models/trade-data')
 const PriceProviderBase = require('./providers/price-provider-base')
 const RequestError = require('./providers/request-error')
 const {convertCandles, getRoute, describeRate, stablecoins, rateLookback} = require('./conversion')
+const {createFetchRoutes, isRouteBroken, runOnRoute} = require('./route-context')
 
 /**
  * @typedef {import('./models/trade-data')} TradeData
@@ -41,8 +42,9 @@ const {convertCandles, getRoute, describeRate, stablecoins, rateLookback} = requ
 
 /**
  * @typedef {Object} FetchOptions
- * @property {number} [batchSize] - force fetch data from provider
- * @property {number} [batchDelay] - delay between batches
+ * @property {number} [batchSize] - number of lanes: with gateways at most one per gateway, without them all direct;
+ * 0 or less starts every request at once
+ * @property {number} [batchDelay] - minimum milliseconds between two starts on one lane's route
  * @property {string[]} [sources] - list of sources to fetch data from
  * @property {number} [timeout] - request timeout
  * @property {number} [deadline] - time limit for the whole fetch, in milliseconds; requests still running then are ignored
@@ -102,22 +104,48 @@ function getPairs(assets, baseAsset) {
 }
 
 /**
- * Splits requests into batches
- * @template T
- * @param {T[]} items - list of requests
- * @param {number} batchSize - batch size
- * @returns {Array<T[]>} list of batches
+ * @param {number} batchSize - the lane count asked for
+ * @returns {number} the whole number of lanes; 0 means no pacing: 0 or less, or not a finite number
  */
-function getBatches(items, batchSize) {
-    if (items.length === 0)
+function getLaneCount(batchSize) {
+    return Number.isFinite(batchSize) && batchSize >= 1 ? Math.floor(batchSize) : 0
+}
+
+/**
+ * @param {Array<string|undefined>} routes - the configured routes, as `getConfiguredRoutes` gives them
+ * @returns {boolean} true when no gateways are configured: the direct route is the only one
+ */
+function hasNoGateways(routes) {
+    return routes.length === 1 && routes[0] === undefined
+}
+
+/**
+ * The route of each lane. A lane sends one request at a time, first through its own route. With gateways there is one
+ * lane per route, in config order, so two lanes never share a gateway. Without gateways every lane goes direct.
+ * @param {Array<string|undefined>} routes - the configured routes, as `getConfiguredRoutes` gives them
+ * @param {number} laneCount - lanes asked for, as `getLaneCount` gives it; 0: one lane per request, all at once
+ * @param {number} requestCount - requests in the queue
+ * @returns {Array<string|undefined>} gateway url of each lane, undefined for direct
+ */
+function getLaneRoutes(routes, laneCount, requestCount) {
+    if (routes.length === 0) //gateways configured and none usable: no lane, so nothing is sent
         return []
-    if (batchSize <= 0)
-        return [items]
-    const batches = []
-    for (let i = 0; i < items.length; i += batchSize) {
-        batches.push(items.slice(i, i + batchSize))
-    }
-    return batches
+    if (laneCount === 0) //no pacing: every request starts at once, the routes taken in turn
+        return Array.from({length: requestCount}, (_, i) => routes[i % routes.length])
+    if (hasNoGateways(routes))
+        return Array.from({length: laneCount}, () => undefined)
+    return routes.slice(0, laneCount)
+}
+
+/**
+ * The start slot key of a direct lane when no gateways are configured. Each such lane has a slot of its own, so up to
+ * `batchSize` direct requests start per `batchDelay`; lane i of one call and lane i of another share lane i's slot.
+ * A gateway url always has a scheme, so it never equals this key.
+ * @param {number} laneIndex - index of the lane in its call
+ * @returns {string}
+ */
+function directLaneSlot(laneIndex) {
+    return `direct lane ${laneIndex}`
 }
 
 /**
@@ -161,8 +189,9 @@ const maxAttempts = 3
 const retryDelay = 200
 const marketsWindow = 60 * 60 * 1000
 
-//start of each provider's latest batch, reserved in advance, so batches stay apart across calls too
-const batchStarts = new Map()
+//start of the latest request on each route of each provider (by provider, then by gateway url, undefined for direct;
+//without gateways, by direct lane: directLaneSlot), reserved in advance, so starts on one route stay apart across calls too
+const laneStarts = new Map()
 
 /**
  * @param {number} ms - delay in milliseconds
@@ -325,18 +354,26 @@ function mergeMarketsTradesData(provider, marketsTradesData, timestamp, timefram
 }
 
 /**
- * Waits for the provider's next batch slot. Batches of one provider start at least `batchDelay` apart whichever call
- * they belong to, so a call that follows another one right away, or runs next to it, does not double the request rate.
- * The slot is reserved before the wait, so concurrent calls take turns. Nothing waits after a call's last batch.
- * @param {PriceProviderBase} provider - provider about to send a batch
- * @param {number} batchDelay - minimum milliseconds between the starts of two batches
+ * Waits for the next start slot of a provider's route. Two requests of one provider start on one route at least
+ * `batchDelay` apart whichever lane or call they belong to, so a call that follows another one right away, or runs next
+ * to it, does not double the request rate through a gateway. The slot is reserved before the wait, so concurrent lanes
+ * and calls on the same route take turns. Without gateways each direct lane has a slot of its own (`directLaneSlot`).
+ * @param {PriceProviderBase} provider - provider about to send a request
+ * @param {string|undefined} slotKey - gateway url of the lane, undefined for direct; without gateways, the lane's
+ * `directLaneSlot`
+ * @param {number} batchDelay - minimum milliseconds between two starts on the slot
  * @returns {Promise<void>}
  */
-async function waitForBatchSlot(provider, batchDelay) {
+async function waitForLaneSlot(provider, slotKey, batchDelay) {
+    let starts = laneStarts.get(provider)
+    if (!starts) {
+        starts = new Map()
+        laneStarts.set(provider, starts)
+    }
     const now = Date.now()
-    const previous = batchStarts.get(provider)
+    const previous = starts.get(slotKey)
     const slot = previous === undefined || !(batchDelay > 0) ? now : Math.max(now, previous + batchDelay)
-    batchStarts.set(provider, slot)
+    starts.set(slotKey, slot)
     if (slot > now)
         await sleep(slot - now)
 }
@@ -375,21 +412,26 @@ async function ensureMarketLoaded(provider, timeout, deadlineAt = Infinity) {
  * Fills `slots` (one per pair, in pair order) as each pair settles, so a caller that stops waiting at the deadline keeps
  * every pair that has answered. A pair settles when the last of its markets has answered and, for a market priced in
  * USDT or USDC, the markets of that coin's rate route too; each market is converted to dollars then, before the pair's
- * markets are merged. The rate markets head the request list and share its batches, and a batch waits for its asset
- * requests only, so a slow rate request holds back nothing that does not need it. A rate market is asked for the
+ * markets are merged. The requests go out in lanes: one per gateway route (`batchSize` of them on the direct route when
+ * no gateway is configured), each sending one request at a time, first through its own route, and starting it at least
+ * `batchDelay` after the route's previous start. The rate markets head the queue, and a lane waits for its asset
+ * requests only, so a slow rate request holds back nothing that does not need it. A lane whose route is broken for the
+ * exchange moves to the first configured route that is not broken and has no lane, or stops when there is none; when
+ * every configured route is broken, the requests no lane took fail without being sent. With `batchSize` 0 or less,
+ * every request starts at once. A rate market is asked for the
  * candles that fit into the `rateLookback` minutes before `timestamp` as well, in the same request, so a minute without
  * a trade can take the most recent rate. A market is requested once, also when two requested pairs resolve to it or
  * when it is both a rate market and an asset's market; the asset then reports only its `count` candles from
  * `timestamp`. A rate market is also asked once whether it is tradable, when its candles are first requested; it has
  * answered only once both requests have. A route with a market that is not tradable gives no rate for this fetch, so
- * the markets it converts are reported as fetched, as with no rate market. No batch starts after the deadline.
+ * the markets it converts are reported as fetched, as with no rate market. No lane starts a request after the deadline.
  * @param {PriceProviderBase} provider - provider to fetch from
  * @param {Pair[]} pairs - pairs to fetch
  * @param {number} timestamp - first candle timestamp in seconds
  * @param {number} timeframe - timeframe in minutes
  * @param {number} count - number of candles
  * @param {{batchSize: number, batchDelay: number, timeout: number, marketMode: string, conversionSteps: number}} options -
- * batch size in requests, minimum milliseconds between batch starts, request timeout in milliseconds, market mode,
+ * the lane count, minimum milliseconds between two starts on one route, request timeout in milliseconds, market mode,
  * conversion steps (0, 1 or 2; nothing is converted when it is missing)
  * @param {Array<TradeData[]>} slots - receives the trades data of each pair
  * @param {number} deadlineAt - epoch milliseconds after which no new work starts
@@ -435,8 +477,8 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             const item = {
                 pair, market, rate, window: rate ? rateWindow : assetWindow, claimed: false, candles: undefined, status: undefined
             }
-            //each item is resolved exactly once: by its request, as failed without one, or as unsent after the last
-            //batch; pairsSettled finishes only because of that. a rate market's status is stored before it resolves
+            //each item is resolved exactly once: by its request, as failed without one, or as unsent once the lanes have
+            //ended; pairsSettled finishes only because of that. a rate market's status is stored before it resolves
             item.promise = new Promise(resolve => {
                 item.resolve = (candles, status) => {
                     if (rate) {
@@ -482,20 +524,20 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             //a rate market for this fetch: the candles are reported as fetched in every minute, as with no rate market
             return convertCandles(candles, routeCandles && !notTradable(route) ? routeCandles : null)
         }
-        //a pair without a market is answered here without a request, so it takes no batch slot
+        //a pair without a market is answered here without a request, so it takes no start slot
         const pairsDone = pairs.map(async (_, pairIndex) => {
             const results = await Promise.all(requests.filter(request => request.pairIndex === pairIndex).map(settleRequest))
             if (results.some(result => result === undefined)) //still running at the deadline: the slot stays empty
                 return
             slots[pairIndex] = mergeMarketsTradesData(provider, results, timestamp, timeframe, count)
         })
-        //awaited after the last batch; until then a failure must reach the catch below, not go unhandled
+        //awaited once the lanes have ended; until then a failure must reach the catch below, not go unhandled
         const pairsSettled = Promise.all(pairsDone)
         pairsSettled.catch(() => {})
         const start = item => {
             item.claimed = true
             //a rate market is asked once per fetch whether it is tradable, together with its candles: the same timeout, no
-            //retry and no batch slot of its own. the promise never rejects
+            //retry and no start slot of its own. the promise never rejects
             const status = item.rate ? getMarketStatus(provider, item.market.symbol, timeout) : undefined
             //the item resolves once both requests have answered, whichever answers first
             const answer = candles => Promise.resolve(status).then(tradable => item.resolve(candles, tradable))
@@ -525,19 +567,109 @@ async function getProviderTradesData(provider, pairs, timestamp, timeframe, coun
             item.resolve(null)
             return false
         })
-        for (const batch of getBatches([...fetches.values()], batchSize)) {
-            if (withoutFailedRoutes(batch).length === 0) //nothing left to ask for, so no slot is taken
-                continue
-            await waitForBatchSlot(provider, batchDelay)
-            if (Date.now() >= deadlineAt) //checked after the wait for the slot, which can itself run past the deadline
-                break
-            //looked at again at the start of the batch: a rate request may have failed during the wait
-            const toSend = withoutFailedRoutes(batch.filter(item => !item.claimed))
-            toSend.forEach(start)
-            //the batch waits for its asset requests only, so a slow rate request holds back nothing that does not need it
-            await Promise.all(toSend.filter(item => !item.rate).map(item => item.promise))
+        const queue = [...fetches.values()]
+        //what a lane may take next, in queue order; a market whose rate has failed is answered here, without a request
+        const takeable = () => withoutFailedRoutes(queue.filter(item => !item.claimed))
+        //the routes found broken in this fetch; the next fetch starts with none
+        const fetchRoutes = createFetchRoutes()
+        const isBroken = route => isRouteBroken(fetchRoutes, route)
+        const laneCount = getLaneCount(batchSize)
+        const configuredRoutes = PriceProviderBase.getConfiguredRoutes()
+        const laneRoutes = getLaneRoutes(configuredRoutes, laneCount, queue.length)
+        //without gateways the direct route is never broken, so a lane never moves, and each lane paces its own starts
+        const noGateways = hasNoGateways(configuredRoutes)
+        //the number of lanes on each route
+        const lanesOn = new Map()
+        const hold = (route, lanes) => lanesOn.set(route, (lanesOn.get(route) ?? 0) + lanes)
+        laneRoutes.forEach(route => hold(route, 1))
+        //the first configured route, in config order, that is not broken and has no lane; -1 when there is none
+        const freeRoute = () => configuredRoutes.findIndex(route => !(lanesOn.get(route) > 0) && !isBroken(route))
+        //lanes waiting for a start slot. a lane takes a slot only for a request no waiting lane will take, so it does not
+        //hold a route's slot for nothing; it waits instead until a waiting lane has its slot, then looks again
+        let waiting = 0
+        let idle = null
+        const waitIdle = () => {
+            if (!idle) {
+                let wake
+                const promise = new Promise(resolve => {
+                    wake = resolve
+                })
+                idle = {promise, wake}
+            }
+            return idle.promise
         }
-        for (const item of fetches.values()) {
+        const wakeIdle = () => {
+            const woken = idle
+            idle = null
+            woken?.wake()
+        }
+        //a lane sends one request at a time, first through its own route. when its route is broken for the exchange, it
+        //moves to the first free route in config order, whose pacing it then follows, so two lanes still never share a
+        //route. it ends when nothing is left, at the deadline, or when its route is broken and no route is free
+        const runLane = async (firstRoute, laneIndex) => {
+            let route = firstRoute
+            //false when the route is broken and the lane has nowhere to go
+            const onWorkingRoute = () => {
+                if (!isBroken(route))
+                    return true
+                const free = freeRoute()
+                if (free === -1)
+                    return false
+                hold(route, -1)
+                route = configuredRoutes[free]
+                hold(route, 1)
+                return true
+            }
+            for (;;) {
+                if (Date.now() >= deadlineAt)
+                    return 'deadline'
+                if (!onWorkingRoute())
+                    return 'broken'
+                const left = takeable().length
+                if (left === 0)
+                    return 'done'
+                if (left <= waiting) {
+                    await waitIdle()
+                    continue
+                }
+                if (laneCount > 0) {
+                    waiting++
+                    await waitForLaneSlot(provider, noGateways ? directLaneSlot(laneIndex) : route, batchDelay)
+                    waiting--
+                    wakeIdle()
+                    //checked after the wait as well: it can itself run past the deadline, and the route can break during
+                    //it; a lane that moves waits again, for its new route's slot
+                    if (Date.now() >= deadlineAt)
+                        return 'deadline'
+                    if (isBroken(route)) {
+                        if (!onWorkingRoute())
+                            return 'broken'
+                        continue
+                    }
+                }
+                //looked at again after the wait: a rate request may have failed during it
+                const [item] = takeable()
+                if (!item)
+                    return 'done'
+                //the request and its retries try the lane's route first
+                runOnRoute(fetchRoutes, route, () => start(item))
+                //a lane waits for its asset request only, so a slow rate request holds back nothing that does not need it
+                if (!item.rate)
+                    await item.promise
+            }
+        }
+        await Promise.all(laneRoutes.map(runLane))
+        const unsent = queue.filter(item => !item.claimed)
+        //every configured route is broken for the exchange: what no lane took fails as a request that failed, and is not
+        //sent. otherwise a lane still had a route, and what it did not take was cut off by the deadline
+        if (unsent.length > 0 && configuredRoutes.every(isBroken)) {
+            console.warn({msg: 'Every gateway failed for the exchange; requests not sent', exchange: provider.name, requests: unsent.length})
+            for (const item of unsent) {
+                item.claimed = true
+                item.resolve(null)
+            }
+        }
+        for (const item of queue) {
             if (!item.claimed) //the deadline came first
                 item.resolve(undefined)
         }

@@ -320,7 +320,7 @@ describe('market mode', () => {
     })
 })
 
-describe('batches count requests, not pairs', () => {
+describe('lanes count requests, not pairs', () => {
     const markets = ['BTCUSDT', 'BTCUSDC', 'BTCUSD', 'ETHUSDT', 'ETHUSDC', 'ETHUSD', 'SOLUSDT', 'SOLUSDC', 'SOLUSD']
 
     beforeEach(() => {
@@ -331,14 +331,14 @@ describe('batches count requests, not pairs', () => {
         jest.restoreAllMocks()
     })
 
-    test('first mode sends one request per pair', async () => {
+    test('first mode sends one request per pair, at most one per lane at a time', async () => {
         const exchange = stubExchange('binance', markets, () => [])
         await getPriceData(['BTC', 'ETH', 'SOL'], {sources: ['binance'], batchSize: 2})
         expect(exchange.requested).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT'])
         expect(exchange.maxInFlight()).toBe(2)
     })
 
-    test('combine mode keeps the batch size when a pair needs several requests', async () => {
+    test('combine mode keeps the lane count when a pair needs several requests', async () => {
         const exchange = stubExchange('binance', markets, () => [])
         await getPriceData(['BTC', 'ETH', 'SOL'], {sources: ['binance'], batchSize: 2, marketMode: 'combine'})
         expect(exchange.requested).toHaveLength(9)
@@ -346,7 +346,7 @@ describe('batches count requests, not pairs', () => {
     })
 })
 
-describe('batch pacing', () => {
+describe('lane pacing', () => {
     const batchDelay = 300
     //Windows timers can fire up to a tick early, so spacing is checked with a small margin
     const margin = 20
@@ -361,7 +361,7 @@ describe('batch pacing', () => {
         jest.restoreAllMocks()
     })
 
-    test('a pair without a market takes no batch slot', async () => {
+    test('a pair without a market takes no start slot', async () => {
         const exchange = stubExchange('binance', ['BTCUSDT'], () => [])
         const called = Date.now()
         const matrix = await getPriceData(['MATIC', 'DAI', 'BTC'], {sources: ['binance'], batchSize: 1, batchDelay})
@@ -377,7 +377,7 @@ describe('batch pacing', () => {
         expect(matrix.map(slot => slot[0][0].volume)).toEqual([10000000n, 10000000n])
     })
 
-    test('the last batch is not followed by a wait', async () => {
+    test('the last request of a lane is not followed by a wait', async () => {
         const exchange = stubExchange('binance', ['BTCUSDT', 'ETHUSDT'], () => [])
         const called = Date.now()
         await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay})
@@ -386,7 +386,7 @@ describe('batch pacing', () => {
         expect(elapsed).toBeLessThan(2 * batchDelay - 100)
     })
 
-    test('the first batch of the next call keeps its distance from the previous one', async () => {
+    test('the first start of the next call keeps its distance from the previous one on the lane\'s route', async () => {
         const exchange = stubExchange('binance', ['BTCUSDT'], () => [])
         await getPriceData(['BTC'], {sources: ['binance'], batchSize: 1, batchDelay})
         await getPriceData(['BTC'], {sources: ['binance'], batchSize: 1, batchDelay})
@@ -394,7 +394,7 @@ describe('batch pacing', () => {
         expect(exchange.startedAt[1] - exchange.startedAt[0]).toBeGreaterThanOrEqual(batchDelay - margin)
     })
 
-    test('concurrent calls take turns', async () => {
+    test('concurrent calls take turns on a route', async () => {
         const exchange = stubExchange('binance', ['BTCUSDT'], () => [])
         await Promise.all([
             getPriceData(['BTC'], {sources: ['binance'], batchSize: 1, batchDelay}),

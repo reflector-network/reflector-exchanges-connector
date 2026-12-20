@@ -178,10 +178,12 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
         expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
     })
 
-    test('a slow rate request does not hold back the next batch', async () => {
+    test('with one lane, a slow rate request does not hold back the next start', async () => {
         const exchange = stubBinance(['USDTUSD', 'BTCUSDT', 'ETHUSD'], binance, {USDTUSD: 300})
         const matrix = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 0})
         await settled(exchange)
+        //a lane waits for its asset requests, not for a rate request
+        expect(exchange.startedAt[1] - exchange.startedAt[0]).toBeLessThan(150)
         expect(exchange.startedAt[2] - exchange.startedAt[0]).toBeLessThan(150)
         expect(volumes(matrix, 0)[0]).toBe(1900000000000n)
     })
@@ -235,7 +237,7 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
                 [[[1000000000000n, 10000000n]], [[30000000000n, 10000000n]]]
             ]
         }
-        //one batch: first mode sends USDTUSD, BTCUSDT and ETHUSD, combine mode BTCUSD too
+        //every request at once (batchSize 0): first mode sends USDTUSD, BTCUSDT and ETHUSD, combine mode BTCUSD too
         const requestCount = {first: 3, combine: 4}
         for (const marketMode of ['first', 'combine']) {
             const runs = []
@@ -272,10 +274,11 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
         }
     })
 
-    test('a rate request that fails in the same batch as the markets it converts gives the same figures as when they are not requested', async () => {
+    test('a rate request that fails after the markets it converts were sent gives the same figures as when they are not requested', async () => {
         const markets = ['USDTUSD', 'BTCUSDT', 'ETHUSD']
         const failing = {...binance, USDTUSD: new RequestError('api.binance.com', {status: 400})}
-        //one batch: BTCUSDT is sent before the rate has failed, and comes out blank when it is converted
+        //every request at once (batchSize 0): BTCUSDT is sent before the rate has failed, and comes out blank when it is
+        //converted
         const together = stubBinance(markets, failing)
         const sent = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 0})
         await settled(together)
@@ -283,8 +286,8 @@ describe('the fetch converts USDT and USDC amounts to dollars', () => {
         expect(volumes(sent, 0)).toEqual([0n, 0n])
         expect(coins(sent, 0)).toEqual([0n, 0n])
         expect(volumes(sent, 1)).toEqual([30000000000n, 30000000000n])
-        //the other path, as in the test of a failed rate request: the rate has failed before the next batch starts, so
-        //BTCUSDT is not sent
+        //the other path, as in the test of a failed rate request: one lane, and the rate has failed before the lane's next
+        //start, so BTCUSDT is not sent
         const apart = stubBinance(markets, failing)
         const skipped = await getPriceData(['BTC', 'ETH'], {sources: ['binance'], batchSize: 1, batchDelay: 50})
         await settled(apart)
@@ -616,8 +619,8 @@ describe('a rate market that is not tradable', () => {
         expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1 of 2 pairs from binance'))
     })
 
-    //one batch per market, 30 ms apart: USDC-USDT, then USDT-USD, then EURC-USDC. USDT-USD's status answers before the
-    //EURC-USDC batch starts (0 ms) or after it (100 ms)
+    //one lane, its starts 30 ms apart: USDC-USDT, then USDT-USD, then EURC-USDC. USDT-USD's status answers before
+    //EURC-USDC starts (0 ms) or after it (100 ms)
     test.each([[0, false], [100, true]])('8a. two steps, the other market failed: counted as dollars whichever answers first (status after %p ms)', async (statusDelay, eurcFirst) => {
         const failed = {...okx, 'USDC-USDT': new RequestError('www.okx.com', {status: 400})}
         let eurcRequested

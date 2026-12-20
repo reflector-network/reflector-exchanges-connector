@@ -3,6 +3,7 @@ const https = require('https')
 const http = require('http')
 const {default: axios} = require('axios')
 const TradeData = require('../models/trade-data')
+const {routeContext} = require('../route-context')
 const RequestError = require('./request-error')
 const {signRequest, verifyAnswer, parseBody} = require('./gateway-signature')
 
@@ -235,6 +236,21 @@ class PriceProviderBase {
                 routes.push(gateway)
         }
         if (gateways.includes(undefined)) //useCurrentProvider named the local host as a route; that is a choice, not a fall-back
+            routes.push(undefined)
+        return routes
+    }
+
+    /**
+     * The routes the operator configured, in config order: the usable gateways, then direct when `useCurrentProvider`
+     * chose it. No gateways configured gives the direct route alone; gateways configured and none usable gives none.
+     * @returns {Array<string|undefined>}
+     */
+    static getConfiguredRoutes() {
+        const gateways = PriceProviderBase.gatewayUrls
+        if (!gateways)
+            return [undefined]
+        const routes = gateways.filter(gateway => gateway !== undefined)
+        if (gateways.includes(undefined))
             routes.push(undefined)
         return routes
     }
@@ -606,6 +622,18 @@ class PriceProviderBase {
     }
 
     /**
+     * Whether an answer with a 2xx status carries the exchange's rate limit in its body. Such an answer is handled like
+     * an HTTP 429.
+     * @param {any} data - response payload
+     * @returns {boolean}
+     * @protected
+     */
+    //eslint-disable-next-line no-unused-vars
+    __isRateLimited(data) {
+        return false
+    }
+
+    /**
      * Walks the routes for one request. With gateways configured the walk never ends in a direct request: a direct
      * request would show the node's ip to the upstream, so when every gateway route fails the request fails and the
      * tick loses this provider's data. The direct route is walked only when it is a route in its own right - no
@@ -624,15 +652,37 @@ class PriceProviderBase {
         } catch (e) {
             throw new RequestError('invalid-url', {code: 'ERR_INVALID_URL'})
         }
-        const routes = PriceProviderBase.getRoutes(url)
+        const context = routeContext.getStore()
+        const broken = context?.fetchRoutes.broken
+        let routes
+        if (context) {
+            //inside a fetch: the fetch's preferred route first, then the others in config order, none of them broken
+            //for this host; there is no rotation, the fetch's lanes spread the load
+            const configured = PriceProviderBase.getConfiguredRoutes()
+                .filter(gatewayUrl => gatewayUrl === undefined || !broken.has(`${gatewayUrl}|${host}`))
+            const preferred = context.preferredRoute
+            routes = configured.includes(preferred) ? [preferred, ...configured.filter(gatewayUrl => gatewayUrl !== preferred)] : configured
+            if (routes.length === 0)
+                throw new RequestError(host, {code: RequestError.noRouteCode})
+        } else {
+            routes = PriceProviderBase.getRoutes(url)
+        }
         if (routes.length === 0) //fail closed before any transport call; setGateway already logged why
             throw new RequestError(host, {code: RequestError.noRouteCode})
         let lastError = null
-        for (const gatewayUrl of routes) {
+        for (const [index, gatewayUrl] of routes.entries()) {
+            //a gateway that another request of the fetch broke while this walk ran is skipped as well
+            if (index > 0 && broken && gatewayUrl !== undefined && broken.has(`${gatewayUrl}|${host}`))
+                continue
             try {
-                return await PriceProviderBase.sendRequest(url, options, gatewayUrl)
+                const response = await PriceProviderBase.sendRequest(url, options, gatewayUrl)
+                if (this.__isRateLimited(response.data))
+                    throw new RequestError(host, {status: 429})
+                return response
             } catch (error) {
                 lastError = error
+                if (broken && gatewayUrl !== undefined && RequestError.breaksRoute(error))
+                    broken.add(`${gatewayUrl}|${host}`)
                 //a failure that is about this gateway and says nothing about the upstream is a broken route: the
                 //walk goes on instead of ending. ERR_INVALID_URL can only come from composing the gateway url, both
                 //urls being parsed before the walk starts. A 407 is the gateway refusing the key: a gateway turns an
